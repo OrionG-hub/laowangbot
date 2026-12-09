@@ -2,17 +2,54 @@ name: Release
 on:
   push:
     tags: ['v*']
+    branches: ['master']
+    paths: ['VERSION']
 permissions:
   contents: read
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      should_release: ${{ steps.resolve.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ver=$(tr -d '[:space:]' < VERSION)
+          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid VERSION: $ver" >&2
+            exit 1
+          fi
+          tag="v${ver}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "Tag ${tag} already exists, skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
   test:
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
     uses: ./.github/workflows/ci.yml
     with:
       skip_build: true
   binaries:
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,12 +67,14 @@ jobs:
             release-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}-
       - name: Build all release targets and plugin catalog
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
-            bash scripts/release-target.sh "$GITHUB_REF_NAME" "$target"
+            bash scripts/release-target.sh "$RELEASE_TAG" "$target"
           done
-          bash scripts/build-plugins.sh "$GITHUB_REF_NAME" dist
+          bash scripts/build-plugins.sh "$RELEASE_TAG" dist
       - name: Verify assets and create checksums
         shell: bash
         run: |
@@ -53,7 +92,8 @@ jobs:
           compression-level: 0
           retention-days: 1
   release:
-    needs: [test, binaries]
+    needs: [prepare, test, binaries]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -64,10 +104,13 @@ jobs:
           path: dist
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: dist/*
           fail_on_unmatched_files: true
   docker:
-    needs: [test, binaries]
+    needs: [prepare, test, binaries]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
