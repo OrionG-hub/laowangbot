@@ -10,12 +10,10 @@ concurrency:
 jobs:
   test:
     uses: ./.github/workflows/ci.yml
+    with:
+      skip_build: true
   binaries:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64, windows/arm64]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -27,14 +25,30 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: release-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ hashFiles('**/*.go') }}
+          key: release-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ hashFiles('**/*.go') }}
           restore-keys: |
-            release-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('go.mod', 'go.sum') }}-
-      - run: bash scripts/release-target.sh "$GITHUB_REF_NAME" '${{ matrix.target }}'
+            release-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}-
+      - name: Build all release targets and plugin catalog
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            bash scripts/release-target.sh "$GITHUB_REF_NAME" "$target"
+          done
+          bash scripts/build-plugins.sh "$GITHUB_REF_NAME" dist
+      - name: Verify assets and create checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          for asset in laowangbot-linux-amd64 laowangbot-linux-arm64 laowangbot-darwin-amd64 laowangbot-darwin-arm64 laowangbot-windows-amd64.exe laowangbot-windows-arm64.exe plugins-catalog.json; do
+            test -s "dist/$asset"
+          done
+          cd dist
+          sha256sum laowangbot-* plugins-catalog.json > checksums.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: binary-${{ strategy.job-index }}
-          path: dist/laowangbot-*
+          name: release-dist
+          path: dist/*
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -44,24 +58,10 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
       - uses: actions/download-artifact@v4
         with:
-          pattern: binary-*
+          name: release-dist
           path: dist
-          merge-multiple: true
-      - run: bash scripts/build-plugins.sh "$GITHUB_REF_NAME" dist
-      - name: Verify assets and create checksums
-        shell: bash
-        run: |
-          for asset in laowangbot-linux-amd64 laowangbot-linux-arm64 laowangbot-darwin-amd64 laowangbot-darwin-arm64 laowangbot-windows-amd64.exe laowangbot-windows-arm64.exe plugins-catalog.json; do
-            test -s "dist/$asset"
-          done
-          cd dist
-          sha256sum laowangbot-* plugins-catalog.json > checksums.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
@@ -73,9 +73,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: binary-*
+          name: release-dist
           path: dist
-          merge-multiple: true
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
