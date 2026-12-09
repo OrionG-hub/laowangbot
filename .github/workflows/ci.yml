@@ -21,38 +21,63 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: go vet ./...
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ci-test-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ hashFiles('**/*.go') }}
+          restore-keys: |
+            ci-test-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            ci-test-${{ runner.os }}-
       - run: test -z "$(gofmt -l internal pkg cmd plugins)"
-      - run: go test -race -tags=integration -count=1 -coverprofile=coverage.out ./... && go tool cover -func=coverage.out
-      - uses: actions/upload-artifact@v4
+      - run: go vet ./...
+      - run: go test -race -vet=off -tags=integration -count=1 -coverprofile=coverage.out ./... && go tool cover -func=coverage.out
+      - uses: actions/upload-artifact@v7
         with:
           name: coverage
           path: coverage.out
   build:
     if: ${{ !inputs.skip_build }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64, windows/arm64]
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Cross-compile and vet all 6 targets
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ci-build-${{ matrix.target }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ hashFiles('**/*.go') }}
+          restore-keys: |
+            ci-build-${{ matrix.target }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            ci-build-${{ matrix.target }}-
+      - name: Cross-compile and vet (${{ matrix.target }})
         run: |
           set -euo pipefail
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
-            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build ./...
-            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go vet ./...
-          done
+          target='${{ matrix.target }}'
+          GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build ./...
+          GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go vet ./...
       - name: Check shell scripts
+        if: matrix.target == 'linux/amd64'
         run: for script in scripts/*.sh; do bash -n "$script" || exit; done
       - name: Check PowerShell script
+        if: matrix.target == 'linux/amd64'
         shell: pwsh
         run: |
           $errors = $null

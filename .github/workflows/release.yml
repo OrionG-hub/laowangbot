@@ -16,7 +16,7 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
       should_release: ${{ steps.resolve.outputs.should_release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 1
       - id: resolve
@@ -51,42 +51,38 @@ jobs:
     needs: [prepare]
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64, windows/arm64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: release-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ hashFiles('**/*.go') }}
+          key: release-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ hashFiles('**/*.go') }}
           restore-keys: |
-            release-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}-
-      - name: Build all release targets and plugin catalog
+            release-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            release-${{ runner.os }}-${{ matrix.target }}-
+      - name: Build ${{ matrix.target }}
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
-            bash scripts/release-target.sh "$RELEASE_TAG" "$target"
-          done
-          bash scripts/build-plugins.sh "$RELEASE_TAG" dist
-      - name: Verify assets and create checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          for asset in laowangbot-linux-amd64 laowangbot-linux-arm64 laowangbot-darwin-amd64 laowangbot-darwin-arm64 laowangbot-windows-amd64.exe laowangbot-windows-arm64.exe plugins-catalog.json; do
-            test -s "dist/$asset"
-          done
-          cd dist
-          sha256sum laowangbot-* plugins-catalog.json > checksums.txt
-      - uses: actions/upload-artifact@v4
+          bash scripts/release-target.sh "$RELEASE_TAG" '${{ matrix.target }}'
+          if [[ '${{ matrix.target }}' == 'linux/amd64' ]]; then
+            bash scripts/build-plugins.sh "$RELEASE_TAG" dist
+          fi
+      - uses: actions/upload-artifact@v7
         with:
-          name: release-dist
+          name: release-bin-${{ strategy.job-index }}
           path: dist/*
           if-no-files-found: error
           compression-level: 0
@@ -98,11 +94,21 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          name: release-dist
+          pattern: release-bin-*
           path: dist
-      - uses: softprops/action-gh-release@v2
+          merge-multiple: true
+      - name: Verify assets and create checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          for asset in laowangbot-linux-amd64 laowangbot-linux-arm64 laowangbot-darwin-amd64 laowangbot-darwin-arm64 laowangbot-windows-amd64.exe laowangbot-windows-arm64.exe plugins-catalog.json; do
+            test -s "dist/$asset"
+          done
+          cd dist
+          sha256sum laowangbot-* plugins-catalog.json > checksums.txt
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
@@ -113,14 +119,15 @@ jobs:
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
-          name: release-dist
+          pattern: release-bin-*
           path: dist
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+          merge-multiple: true
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.release
@@ -129,7 +136,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=release-runtime
           push: false
           outputs: type=oci,dest=/tmp/laowangbot-image.tar
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: docker-multiarch
           path: /tmp/laowangbot-image.tar
