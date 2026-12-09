@@ -25,6 +25,7 @@ func Direct(client func() *bot.Client, capabilities []string) (pluginapi.Host, e
 	}
 	return h, nil
 }
+
 var errSizeLimit = errors.New("size limit exceeded")
 
 type limitCounter struct {
