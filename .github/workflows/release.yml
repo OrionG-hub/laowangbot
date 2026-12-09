@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64, windows/arm64]
+        target: [linux/amd64, linux/arm64]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -103,7 +103,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for asset in laowangbot-linux-amd64 laowangbot-linux-arm64 laowangbot-darwin-amd64 laowangbot-darwin-arm64 laowangbot-windows-amd64.exe laowangbot-windows-arm64.exe plugins-catalog.json; do
+          for asset in laowangbot-linux-amd64 laowangbot-linux-arm64 plugins-catalog.json; do
             test -s "dist/$asset"
           done
           cd dist

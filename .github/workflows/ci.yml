@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64, windows/arm64]
+        target: [linux/amd64, linux/arm64]
     defaults:
       run:
         shell: bash
@@ -76,10 +76,3 @@ jobs:
       - name: Check shell scripts
         if: matrix.target == 'linux/amd64'
         run: for script in scripts/*.sh; do bash -n "$script" || exit; done
-      - name: Check PowerShell script
-        if: matrix.target == 'linux/amd64'
-        shell: pwsh
-        run: |
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/install.ps1", [ref]$null, [ref]$errors) | Out-Null
-          if ($errors) { throw $errors }
