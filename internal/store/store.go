@@ -15,8 +15,8 @@ import (
 type Store[T any] struct {
 	path     string
 	defaults func() T
-	mu       sync.Mutex
-	cached   *T
+	mu       sync.RWMutex
+	raw      []byte
 }
 
 // New 创建一个 store。defaults 生成文件不存在或为空时所代表的文档；
@@ -28,9 +28,9 @@ func New[T any](path string, defaults func() T) *Store[T] {
 // Path 是文档所在的路径。
 func (s *Store[T]) Path() string { return s.path }
 
-func (s *Store[T]) load() (*T, error) {
-	if s.cached != nil {
-		return s.cached, nil
+func (s *Store[T]) loadLocked() ([]byte, error) {
+	if s.raw != nil {
+		return s.raw, nil
 	}
 	value := s.defaults()
 	raw, err := os.ReadFile(s.path)
@@ -43,54 +43,63 @@ func (s *Store[T]) load() (*T, error) {
 			return nil, fmt.Errorf("%s: %w", s.path, err)
 		}
 	}
-	s.cached = &value
-	return s.cached, nil
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	s.raw = encoded
+	return s.raw, nil
 }
 
 // Read 返回文档的一份副本。
 func (s *Store[T]) Read() (T, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	value, err := s.load()
-	if err != nil {
+	s.mu.RLock()
+	raw := s.raw
+	s.mu.RUnlock()
+
+	if raw == nil {
+		s.mu.Lock()
+		var err error
+		raw, err = s.loadLocked()
+		s.mu.Unlock()
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+	}
+
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
 		var zero T
 		return zero, err
 	}
-	return clone(*value)
+	return out, nil
 }
 
 // Update 用 mutate 修改文档再写回。mutate 返回错误时，文件保持不动。
 func (s *Store[T]) Update(mutate func(value *T) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	current, err := s.load()
+	raw, err := s.loadLocked()
 	if err != nil {
 		return err
 	}
-	working, err := clone(*current)
-	if err != nil {
+	var working T
+	if err := json.Unmarshal(raw, &working); err != nil {
 		return err
 	}
 	if err := mutate(&working); err != nil {
 		return err
 	}
-	if err := writeAtomic(s.path, working); err != nil {
+	encoded, err := json.MarshalIndent(working, "", " ")
+	if err != nil {
 		return err
 	}
-	s.cached = &working
+	if err := writeAtomicBytes(s.path, encoded); err != nil {
+		return err
+	}
+	s.raw = encoded
 	return nil
-}
-
-func clone[T any](value T) (T, error) {
-	var out T
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return out, err
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return out, err
-	}
-	return out, nil
 }
 
 func writeAtomic(path string, value any) error {
@@ -98,6 +107,10 @@ func writeAtomic(path string, value any) error {
 	if err != nil {
 		return err
 	}
+	return writeAtomicBytes(path, encoded)
+}
+
+func writeAtomicBytes(path string, encoded []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -112,7 +125,10 @@ func writeAtomic(path string, value any) error {
 		cleanup()
 		return err
 	}
-	if _, err := temporary.Write(append(encoded, '\n')); err != nil {
+	buf := make([]byte, len(encoded)+1)
+	copy(buf, encoded)
+	buf[len(encoded)] = '\n'
+	if _, err := temporary.Write(buf); err != nil {
 		cleanup()
 		return err
 	}

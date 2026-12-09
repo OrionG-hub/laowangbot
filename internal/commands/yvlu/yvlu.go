@@ -168,35 +168,10 @@ func shiftEntities(entities []tg.MessageEntityClass, offset int) []tg.MessageEnt
 }
 
 func entityRange(entity tg.MessageEntityClass) (offset, length int) {
-	switch value := entity.(type) {
-	case *tg.MessageEntityBold:
-		return value.Offset, value.Length
-	case *tg.MessageEntityItalic:
-		return value.Offset, value.Length
-	case *tg.MessageEntityCode:
-		return value.Offset, value.Length
-	case *tg.MessageEntityPre:
-		return value.Offset, value.Length
-	case *tg.MessageEntityTextURL:
-		return value.Offset, value.Length
-	case *tg.MessageEntityURL:
-		return value.Offset, value.Length
-	case *tg.MessageEntityUnderline:
-		return value.Offset, value.Length
-	case *tg.MessageEntityStrike:
-		return value.Offset, value.Length
-	case *tg.MessageEntitySpoiler:
-		return value.Offset, value.Length
-	case *tg.MessageEntityBlockquote:
-		return value.Offset, value.Length
-	case *tg.MessageEntityCustomEmoji:
-		return value.Offset, value.Length
-	case *tg.MessageEntityMention:
-		return value.Offset, value.Length
-	case *tg.MessageEntityMentionName:
-		return value.Offset, value.Length
+	if entity == nil {
+		return 0, 0
 	}
-	return 0, 0
+	return entity.GetOffset(), entity.GetLength()
 }
 
 // quoteEntity 是远程服务使用的 entity 结构，沿用 Bot API 的格式而不是 TL。
@@ -290,6 +265,19 @@ type quoteFrom struct {
 
 type quotePhot struct {
 	URL string `json:"url"`
+	img image.Image
+}
+
+func (p quotePhot) MarshalJSON() ([]byte, error) {
+	url := p.URL
+	if url == "" && p.img != nil {
+		if encoded, err := imaging.EncodePNG(p.img); err == nil {
+			url = "data:image/png;base64," + base64.StdEncoding.EncodeToString(encoded)
+		}
+	}
+	return json.Marshal(struct {
+		URL string `json:"url"`
+	}{URL: url})
 }
 
 type quoteReply struct {
@@ -1016,11 +1004,8 @@ func (s *yvluService) avatar(ctx context.Context, inv *command.Invocation, peer 
 	if err != nil {
 		return nil
 	}
-	encoded, err := imaging.EncodePNG(imaging.Flatten(imaging.ResizeCover(decoded, 256, 256), color.Black))
-	if err != nil {
-		return nil
-	}
-	photo := &quotePhot{URL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(encoded)}
+	flattened := imaging.Flatten(imaging.ResizeCover(decoded, 256, 256), color.Black)
+	photo := &quotePhot{img: flattened}
 	if key != "" {
 		s.cacheAvatar(key, photo)
 	}

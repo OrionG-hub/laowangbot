@@ -43,36 +43,42 @@ func HTMLPages(text string, limit int) []string {
 	type open struct{ name, tag string }
 	var pages []string
 	var stack []open
-	page, visible := "", false
-	closing := func() string {
-		var b strings.Builder
+	var page strings.Builder
+	visible := false
+	closingLen := 0
+	writeClosing := func(b *strings.Builder) {
 		for index := len(stack) - 1; index >= 0; index-- {
-			b.WriteString("</" + stack[index].name + ">")
+			b.WriteString("</")
+			b.WriteString(stack[index].name)
+			b.WriteByte('>')
 		}
-		return b.String()
 	}
 	flush := func() {
 		if visible {
-			pages = append(pages, page+closing())
+			writeClosing(&page)
+			pages = append(pages, page.String())
 		}
-		var b strings.Builder
+		page.Reset()
 		for _, tag := range stack {
-			b.WriteString(tag.tag)
+			page.WriteString(tag.tag)
 		}
-		page, visible = b.String(), false
+		visible = false
 	}
 	appendToken := func(token string, content bool) {
-		if len(page)+len(token)+len(closing()) > limit {
+		if page.Len()+len(token)+closingLen > limit {
 			flush()
 		}
-		page += token
+		page.WriteString(token)
 		visible = visible || content
 	}
 	for _, token := range tokenizeHTML(text) {
 		if strings.HasPrefix(token, "</") && strings.HasSuffix(token, ">") {
 			name := strings.ToLower(strings.TrimSpace(token[2 : len(token)-1]))
 			if len(stack) > 0 && stack[len(stack)-1].name == name {
-				page += "</" + name + ">"
+				page.WriteString("</")
+				page.WriteString(name)
+				page.WriteByte('>')
+				closingLen -= len(name) + 3
 				stack = stack[:len(stack)-1]
 				continue
 			}
@@ -91,11 +97,13 @@ func HTMLPages(text string, limit int) []string {
 					valid = attrs == "" || attrs == "expandable"
 				}
 				if valid {
-					if len(page)+len(token)+len(closing())+len(name)+3 > limit {
+					tagCloseLen := len(name) + 3
+					if page.Len()+len(token)+closingLen+tagCloseLen > limit {
 						flush()
 					}
-					page += token
+					page.WriteString(token)
 					stack = append(stack, open{name: name, tag: token})
+					closingLen += tagCloseLen
 					continue
 				}
 			}
@@ -105,7 +113,24 @@ func HTMLPages(text string, limit int) []string {
 			continue
 		}
 		for _, r := range token {
-			appendToken(Escape(string(r)), true)
+			switch r {
+			case '&':
+				appendToken("&amp;", true)
+			case '<':
+				appendToken("&lt;", true)
+			case '>':
+				appendToken("&gt;", true)
+			case '"':
+				appendToken("&quot;", true)
+			default:
+				var buf [4]byte
+				n := encodeRune(buf[:], r)
+				if page.Len()+n+closingLen > limit {
+					flush()
+				}
+				page.Write(buf[:n])
+				visible = true
+			}
 		}
 	}
 	flush()
@@ -113,6 +138,14 @@ func HTMLPages(text string, limit int) []string {
 		return []string{""}
 	}
 	return pages
+}
+
+func encodeRune(p []byte, r rune) int {
+	if uint32(r) < 0x80 {
+		p[0] = byte(r)
+		return 1
+	}
+	return copy(p, string(r))
 }
 
 func isEntity(token string) bool {

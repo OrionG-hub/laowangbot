@@ -402,14 +402,16 @@ func validateRequest(v Manifest, r Request) error {
 
 // Worker serializes request/response exchanges with an explicitly persistent process.
 type Worker struct {
-	stdout   io.ReadCloser
-	gate     chan struct{}
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
-	scanner  *bufio.Scanner
-	cancel   context.CancelFunc
-	done     chan error
-	manifest Manifest
+	stdout    io.ReadCloser
+	gate      chan struct{}
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	scanner   *bufio.Scanner
+	cancel    context.CancelFunc
+	done      chan error
+	manifest  Manifest
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (m Manager) start(ctx context.Context, name string) (*Worker, error) {
@@ -495,15 +497,18 @@ func (m Manager) StartWorker(ctx context.Context, name string) (*Worker, error) 
 	return m.start(ctx, name)
 }
 func (w *Worker) Close() error {
-	w.cancel()
-	_ = w.stdout.Close()
-	_ = w.stdin.Close()
-	select {
-	case e := <-w.done:
-		return e
-	case <-time.After(2 * time.Second):
-		return errors.New("plugin process did not stop")
-	}
+	w.closeOnce.Do(func() {
+		w.cancel()
+		_ = w.stdout.Close()
+		_ = w.stdin.Close()
+		select {
+		case e := <-w.done:
+			w.closeErr = e
+		case <-time.After(2 * time.Second):
+			w.closeErr = errors.New("plugin process did not stop")
+		}
+	})
+	return w.closeErr
 }
 func (w *Worker) Call(ctx context.Context, r Request) (Response, error) {
 
@@ -614,4 +619,4 @@ func copyPlugin(source, stage string, v Manifest) error {
 	})
 }
 
-var hostCapabilities = map[string]bool{"self": true, "resolve": true, "identity": true, "history": true, "messages": true, "send": true, "send_file": true, "send_photo": true, "chat_action": true, "folders": true, "user_info": true, "edit": true, "delete": true, "forward": true, "download": true, "click": true, "webview": true, "webview_data": true}
+var hostCapabilities = map[string]bool{"self": true, "resolve": true, "identity": true, "history": true, "messages": true, "send": true, "send_file": true, "send_photo": true, "chat_action": true, "folders": true, "user_info": true, "edit": true, "delete": true, "forward": true, "download": true, "click": true, "webview": true, "webview_data": true, "react": true, "get_brand": true, "set_brand": true}

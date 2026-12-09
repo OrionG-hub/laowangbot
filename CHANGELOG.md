@@ -1,6 +1,13 @@
 # 变更记录
 
-版本规则：本次主程序升级到 1.0.9。
+版本规则：本次主程序升级到 1.1.7。
+
+## 1.1.7
+
+- 核心运行时与隐私：补全 `RichMessage` IP 隐私打码并优化热路径打码；修复 `tgstate` 持续消息流下刷盘饥饿与 `Close()` 后定时器复活；修复 `Retrier` 吞掉 `ctx.Err()`、嵌套 `<blockquote>` 截断、`Brief` 截断中文 UTF-8、`httpx.Download` 越界写 1 字节等问题。
+- 并发与性能优化：降低 `mediaDC`、`tgstate`、`store`、`webdav` 与 `bh` 锁竞争；`pmcaptcha` 跳过已白名单/已验证用户的重复 `UsersGetFullUser` RPC；优化 `HTMLPages`、消息事件分发、正则缓存及 `bh` 事件驱动调度；移除空转插件的每秒 tick 轮询。
+- 渲染与内存上限：优化 `imaging.ApplyMask`、`statuscard`、`quote/render` 像素与字形热路径，本地 `.yvlu` 跳过头像 PNG+base64 往返；为 `PeerCache`、`tgstate` 和 `twemojiCache` 增加容量上限。
+- 命令与插件修复：修复 `.da` 并发数据竞争、`.yvlu` 丢失 5 类实体、`ai` 非法模型名 panic、`.sum` cron 缺少恢复与分页游标、`.keyword` 延时定时器泄漏、`music_bot` 忽略取消、`trace` 协程泄漏与大小写判断、`qdsg` `ocr_worker.py` 写入竞态、`sysinfo` CPU 差值下溢等问题。
 
 ## 1.0.9
 

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,6 +25,51 @@ var messageLink = regexp.MustCompile(`t\.me/(c/)?([a-zA-Z0-9_]+)/(\d+)`)
 var deepLink = regexp.MustCompile(`(?i)(?:https?://)?t\.me/([a-zA-Z0-9_]+)\?(?:start|startapp)=([^&#\s]+)`)
 var groupLink = regexp.MustCompile(`(?i)(?:https?://)?(?:t\.me/|telegram\.me/|@)(\+?[a-zA-Z0-9_]+)`)
 var uuid = regexp.MustCompile(`[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}`)
+
+var (
+	reNormDate      = regexp.MustCompile(`\d{4}[-/]\d{1,2}[-/]\d{1,2}[^\s|]*`)
+	reNormPercent   = regexp.MustCompile(`\d+\s*%`)
+	reNormDigits    = regexp.MustCompile(`\d[\d,._\s]*`)
+	reMultiSpace    = regexp.MustCompile(`\s+`)
+	reTaggedNext    = regexp.MustCompile(`^\s*(?:[^\w\s]{0,4}\s*)?(?:抽奖|奖品|奖励|开奖|参与|条件|口令|关键词|留言|发起|活动|备注)[^:：\n]{0,12}[:：]`)
+	reTaggedPrize   = regexp.MustCompile(`(?:奖品内容|奖品|奖励|奖项)\s*[:：]?\s*(.*)`)
+	reTaggedDraw    = regexp.MustCompile(`(?:开奖日期|开奖时间|开奖)\s*[:：]?\s*(.*)`)
+	reLotteryIDCN   = regexp.MustCompile(`(?i)(?:抽奖\s*ID|抽奖编号|活动\s*ID|开奖\s*ID)\s*[:：]\s*([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[A-Za-z0-9_-]{10,})`)
+	reLotteryIDJoin = regexp.MustCompile(`(?i)(?:join|lottery|draw|take)\s*[_=-]\s*([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})`)
+	reCountdown     = regexp.MustCompile(`(?:剩余|倒计时|开奖倒计时|还有)\s*[^\n]*`)
+	reDuration      = regexp.MustCompile(`\d+\s*(?:天|小时|时|分钟|分|秒)(?:\s*\d+\s*(?:天|小时|时|分钟|分|秒))*`)
+	reExtractKw     = regexp.MustCompile("(?:关键词|口令|留言)\\s*[:：]\\s*(?:[「“\"']([^「」“”\"'\\n]+)[」”\"']?|([^\\n]+))")
+)
+
+type cachedKeyword struct {
+	re  *regexp2.Regexp
+	err error
+}
+
+var keywordCache struct {
+	mu    sync.RWMutex
+	items map[string]cachedKeyword
+}
+
+func compiledKeywordCached(k string) (*regexp2.Regexp, error) {
+	keywordCache.mu.RLock()
+	entry, ok := keywordCache.items[k]
+	keywordCache.mu.RUnlock()
+	if ok {
+		return entry.re, entry.err
+	}
+	re, err := compileKeyword(k)
+	keywordCache.mu.Lock()
+	if keywordCache.items == nil {
+		keywordCache.items = map[string]cachedKeyword{}
+	}
+	if len(keywordCache.items) >= 512 {
+		clear(keywordCache.items)
+	}
+	keywordCache.items[k] = cachedKeyword{re: re, err: err}
+	keywordCache.mu.Unlock()
+	return re, err
+}
 
 func compileKeyword(k string) (*regexp2.Regexp, error) {
 	k = strings.TrimSpace(k)
@@ -76,7 +122,7 @@ func compileKeyword(k string) (*regexp2.Regexp, error) {
 	return r, e
 }
 func keywordMatches(text, k string) bool {
-	r, e := compileKeyword(k)
+	r, e := compiledKeywordCached(k)
 	if e != nil {
 		return false
 	}
@@ -86,12 +132,11 @@ func keywordMatches(text, k string) bool {
 	v, e := r.MatchString(text)
 	return e == nil && v
 }
-func replace(s, p, r string) string { return regexp.MustCompile(p).ReplaceAllString(s, r) }
 func normalizeField(s string) string {
-	s = replace(s, `\d{4}[-/]\d{1,2}[-/]\d{1,2}[^\s|]*`, "")
-	s = replace(s, `\d+\s*%`, "")
-	s = replace(s, `\d[\d,._\s]*`, "")
-	return strings.TrimSpace(replace(s, `\s+`, " "))
+	s = reNormDate.ReplaceAllString(s, "")
+	s = reNormPercent.ReplaceAllString(s, "")
+	s = reNormDigits.ReplaceAllString(s, "")
+	return strings.TrimSpace(reMultiSpace.ReplaceAllString(s, " "))
 }
 func normalizeLotteryKey(k string) string {
 	if !strings.HasPrefix(k, "lottery:") {
@@ -103,10 +148,8 @@ func normalizeLotteryKey(k string) string {
 	}
 	return k[:p] + ":prize=" + normalizeField(k[p+7:d]) + ":draw=" + normalizeField(k[d+6:])
 }
-func tagged(text string, labels string) string {
+func tagged(text string, start *regexp.Regexp) string {
 	lines := strings.Split(text, "\n")
-	start := regexp.MustCompile(`(?:` + labels + `)\s*[:：]?\s*(.*)`)
-	next := regexp.MustCompile(`^\s*(?:[^\w\s]{0,4}\s*)?(?:抽奖|奖品|奖励|开奖|参与|条件|口令|关键词|留言|发起|活动|备注)[^:：\n]{0,12}[:：]`)
 	for i, line := range lines {
 		m := start.FindStringSubmatch(line)
 		if m == nil {
@@ -124,7 +167,7 @@ func tagged(text string, labels string) string {
 				}
 				continue
 			}
-			if next.MatchString(l) {
+			if reTaggedNext.MatchString(l) {
 				break
 			}
 			v = append(v, l)
@@ -135,13 +178,11 @@ func tagged(text string, labels string) string {
 }
 func dedupKeys(msg api.Message, text, kw string) []string {
 	deep, lottery := "", ""
-	p := regexp.MustCompile(`(?i)(?:抽奖\s*ID|抽奖编号|活动\s*ID|开奖\s*ID)\s*[:：]\s*([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[A-Za-z0-9_-]{10,})`)
-	if m := p.FindStringSubmatch(text); m != nil {
+	if m := reLotteryIDCN.FindStringSubmatch(text); m != nil {
 		lottery = "lottery-id:" + strings.ToLower(m[1])
 	}
 	if lottery == "" {
-		p = regexp.MustCompile(`(?i)(?:join|lottery|draw|take)\s*[_=-]\s*([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})`)
-		if m := p.FindStringSubmatch(text); m != nil {
+		if m := reLotteryIDJoin.FindStringSubmatch(text); m != nil {
 			lottery = "lottery-id:" + strings.ToLower(m[1])
 		}
 	}
@@ -183,7 +224,7 @@ func dedupKeys(msg api.Message, text, kw string) []string {
 		keys = append(keys, fmt.Sprintf("fwd:%s:%s:%s", msg.ForwardID, mid, date))
 	}
 	if kw != "" && !strings.HasPrefix(kw, "/start ") {
-		prize, draw := tagged(text, "奖品内容|奖品|奖励|奖项"), tagged(text, "开奖日期|开奖时间|开奖")
+		prize, draw := tagged(text, reTaggedPrize), tagged(text, reTaggedDraw)
 		if prize != "" || draw != "" {
 			k := []rune("lottery:" + kw + ":prize=" + normalizeField(prize) + ":draw=" + normalizeField(draw))
 			if len(k) > 200 {
@@ -192,9 +233,9 @@ func dedupKeys(msg api.Message, text, kw string) []string {
 			keys = append(keys, string(k))
 		}
 	}
-	n := replace(text, `(?:剩余|倒计时|开奖倒计时|还有)\s*[^\n]*`, "")
-	n = replace(n, `\d+\s*(?:天|小时|时|分钟|分|秒)(?:\s*\d+\s*(?:天|小时|时|分钟|分|秒))*`, "")
-	n = strings.TrimSpace(replace(n, `\s+`, " "))
+	n := reCountdown.ReplaceAllString(text, "")
+	n = reDuration.ReplaceAllString(n, "")
+	n = strings.TrimSpace(reMultiSpace.ReplaceAllString(n, " "))
 	if len([]rune(n)) > 5 {
 		keys = append(keys, fmt.Sprintf("txt:%x", sha256.Sum256([]byte(n))))
 	}
@@ -209,8 +250,7 @@ func (m *Monitor) extract(ctx context.Context, msg api.Message, text, matched st
 		}
 	}
 	clean := strings.NewReplacer("*", "", "_", "", "`", "").Replace(text)
-	p := regexp.MustCompile("(?:关键词|口令|留言)\\s*[:：]\\s*(?:[「“\"']([^「」“”\"'\\n]+)[」”\"']?|([^\\n]+))")
-	k := p.FindStringSubmatch(clean)
+	k := reExtractKw.FindStringSubmatch(clean)
 	if k == nil {
 		return msg.ChatID, ""
 	}

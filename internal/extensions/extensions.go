@@ -139,11 +139,16 @@ func registerEntries(a *app.App, entries []compiled.Entry) error {
 				if !msg.Out && !slices.Contains(m.Events, "message") {
 					return false
 				}
-				payload := messageEvent(msg, c)
-				payload["self_id"] = strconv.FormatInt(c.SelfID(), 10)
 				r.observeIngress(messageDate(msg))
-				raw, _ := json.Marshal(payload)
-				if err := r.enqueue(ctx, event{request: pluginapi.Request{Version: 1, Type: "event", Event: raw}, client: c, message: msg}); err != nil && a.Logger != nil {
+				evObj := buildEvent(msg, c)
+				if m.Name == "monitor" {
+					if f := r.filter.Load(); f != nil && !f.(func(pluginapi.Event) bool)(evObj) {
+						r.stats.filtered.Add(1)
+						return false
+					}
+				}
+				raw, _ := json.Marshal(evObj)
+				if err := r.enqueue(ctx, event{request: pluginapi.Request{Version: 1, Type: "event", Event: raw}, client: c, message: msg, prefiltered: m.Name == "monitor"}); err != nil && a.Logger != nil {
 					a.Logger.Warn("plugin.event_enqueue_failed", "plugin", m.Name, "error", err)
 				}
 				return false
@@ -155,9 +160,10 @@ func registerEntries(a *app.App, entries []compiled.Entry) error {
 }
 
 type event struct {
-	request pluginapi.Request
-	client  *bot.Client
-	message *bot.Message
+	request     pluginapi.Request
+	client      *bot.Client
+	message     *bot.Message
+	prefiltered bool
 }
 type runtime struct {
 	filter   atomic.Value // immutable func(pluginapi.Event) bool
@@ -286,11 +292,13 @@ func (r *runtime) enqueue(ctx context.Context, ev event) error {
 		}
 	}
 
-	if f := r.filter.Load(); f != nil {
-		var input pluginapi.Event
-		if json.Unmarshal(ev.request.Event, &input) == nil && !f.(func(pluginapi.Event) bool)(input) {
-			r.stats.filtered.Add(1)
-			return nil
+	if !ev.prefiltered {
+		if f := r.filter.Load(); f != nil {
+			var input pluginapi.Event
+			if json.Unmarshal(ev.request.Event, &input) == nil && !f.(func(pluginapi.Event) bool)(input) {
+				r.stats.filtered.Add(1)
+				return nil
+			}
 		}
 	}
 	select {
@@ -368,6 +376,41 @@ func (r *runtime) run(ctx context.Context, client *bot.Client) {
 		}
 	}
 }
+func buildEvent(m *bot.Message, c *bot.Client) pluginapi.Event {
+	channelDM := false
+	if m.Out && m.Raw != nil && m.Raw.SavedPeerID != nil && c != nil {
+		if id, ok := m.Channel(); ok {
+			ch, found := c.Peers().Channel(id)
+			channelDM = found && ch.Monoforum
+		}
+	}
+	_, user := m.Sender.(*tg.PeerUser)
+	ev := pluginapi.Event{
+		Type:         "message",
+		ChatID:       m.ChatID,
+		ChatType:     string(m.ChatType),
+		ChannelDM:    channelDM,
+		MessageID:    m.ID,
+		SenderID:     m.SenderID(),
+		SenderIsUser: user,
+		SenderPeerID: bot.PeerID(m.Sender),
+		Text:         m.Text,
+		Edited:       m.Edited,
+		ReplyToID:    m.ReplyToID,
+		Out:          m.Out,
+		Date:         messageDate(m),
+		ReceivedAt:   time.Now().Unix(),
+	}
+	if c != nil {
+		ev.SelfID = strconv.FormatInt(c.SelfID(), 10)
+	}
+	if m.Raw != nil {
+		snap := hostbridge.MessageSnapshot(m)
+		ev.Message = &snap
+	}
+	return ev
+}
+
 func messageEvent(m *bot.Message, clients ...*bot.Client) map[string]any {
 	channelDM := false
 	if m.Out && m.Raw != nil && m.Raw.SavedPeerID != nil && len(clients) > 0 && clients[0] != nil {

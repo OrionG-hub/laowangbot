@@ -196,7 +196,7 @@ func buildChatRequest(cfg aiConfig, sel aiSelection, text, systemPrompt string, 
 	var target string
 	switch {
 	case format == formatGemini:
-		target = aiEndpoint(base, "models/"+sel.Model+":generateContent")
+		target = aiEndpoint(base, "models/"+url.PathEscape(sel.Model)+":generateContent")
 	case format == formatAnthropic:
 		target = aiEndpoint(normalizeOpenAIBaseURL(base), "messages")
 	case provider.Responses:
@@ -214,7 +214,10 @@ func buildChatRequest(cfg aiConfig, sel aiSelection, text, systemPrompt string, 
 	}
 	switch {
 	case format == formatGemini || kind == "local-cliproxy":
-		authenticated, _ := url.Parse(target)
+		authenticated, err := url.Parse(target)
+		if err != nil {
+			return nil, fmt.Errorf("invalid endpoint URL: %w", err)
+		}
 		query := authenticated.Query()
 		if !query.Has("key") {
 			query.Set("key", provider.Key)

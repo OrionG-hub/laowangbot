@@ -151,7 +151,9 @@ func (p *Plugin) searchAndSend(ctx context.Context, ev api.Event, action, keywor
 			p.mu.Lock()
 			p.ready[botName] = true
 			p.mu.Unlock()
-			time.Sleep(500 * time.Millisecond)
+			if !sleepCtx(ctx, 500*time.Millisecond) {
+				return
+			}
 			if _, err := p.host.Call(ctx, api.Call{Method: "send", Target: botName, Text: query}); err != nil {
 				_, _ = p.host.Call(ctx, api.Call{Method: "send", Target: botName, Text: keyword})
 			}
@@ -163,7 +165,9 @@ func (p *Plugin) searchAndSend(ctx context.Context, ev api.Event, action, keywor
 	// Wait for the bot's reply carrying result buttons.
 	var reply *api.Message
 	for i := 0; i < 15; i++ {
-		time.Sleep(700 * time.Millisecond)
+		if !sleepCtx(ctx, 700*time.Millisecond) {
+			return
+		}
 		for _, m := range p.botHistory(ctx, botName, 5) {
 			if m.Out || int64(m.Date) < startTs || len(m.Buttons) == 0 {
 				continue
@@ -193,7 +197,9 @@ func (p *Plugin) searchAndSend(ctx context.Context, ev api.Event, action, keywor
 	// Wait for the audio file message.
 	var media *api.Message
 	for i := 0; i < 20; i++ {
-		time.Sleep(700 * time.Millisecond)
+		if !sleepCtx(ctx, 700*time.Millisecond) {
+			return
+		}
 		for _, m := range p.botHistory(ctx, botName, 6) {
 			if m.Out || m.Date < reply.Date || !m.HasMedia {
 				continue
@@ -218,6 +224,20 @@ func (p *Plugin) searchAndSend(ctx context.Context, ev api.Event, action, keywor
 		return
 	}
 	_, _ = p.host.Call(ctx, api.Call{Method: "delete", Target: chatID, IDs: []int{msgID}})
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // botHistory returns the most recent messages of the music bot chat,

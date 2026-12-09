@@ -68,8 +68,30 @@ func (p *Plugin) localOCR(ctx context.Context, img []byte) (string, error) {
 		}
 	}
 	script := filepath.Join(p.dir, "ocr_worker.py")
-	if e := os.WriteFile(script, []byte(ocrScript), 0600); e != nil {
-		return "", e
+	if existing, err := os.ReadFile(script); err != nil || string(existing) != ocrScript {
+		tmp, err := os.CreateTemp(p.dir, ".ocr_worker_*.py")
+		if err != nil {
+			return "", err
+		}
+		tmpName := tmp.Name()
+		if _, err := tmp.WriteString(ocrScript); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", err
+		}
+		if err := tmp.Chmod(0600); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", err
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpName)
+			return "", err
+		}
+		if err := os.Rename(tmpName, script); err != nil {
+			_ = os.Remove(tmpName)
+			return "", err
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()

@@ -202,40 +202,34 @@ func (c *canvas) faceFor(size float64, idx int) font.Face {
 	return face
 }
 
-func (c *canvas) faceForRune(size float64, r rune) font.Face {
+func (c *canvas) resolveRuneFace(size float64, r rune) (font.Face, bool) {
 	if glyph, _ := c.cjk.GlyphIndex(c.buf, r); glyph != 0 {
-		return c.faceFor(size, fontCJK)
+		return c.faceFor(size, fontCJK), true
 	}
 	if c.sym != nil {
 		if glyph, _ := c.sym.GlyphIndex(c.buf, r); glyph != 0 {
-			return c.faceFor(size, fontSym)
+			return c.faceFor(size, fontSym), true
 		}
 	}
 	if c.math != nil {
 		if glyph, _ := c.math.GlyphIndex(c.buf, r); glyph != 0 {
-			return c.faceFor(size, fontMath)
+			return c.faceFor(size, fontMath), true
 		}
 	}
-	return c.faceFor(size, fontCJK)
+	return nil, false
 }
 
-// hasGlyph 报告三种内嵌字体里是否有这个字的字形；都没有时画出来只会是
-// 方框，调用方应直接跳过该字而不是画方框。
-func (c *canvas) hasGlyph(r rune) bool {
-	if glyph, _ := c.cjk.GlyphIndex(c.buf, r); glyph != 0 {
-		return true
+func (c *canvas) measureRuneWidth(r rune, size float64) fixed.Int26_6 {
+	face, ok := c.resolveRuneFace(size, r)
+	if !ok || face == nil {
+		return 0
 	}
-	if c.sym != nil {
-		if glyph, _ := c.sym.GlyphIndex(c.buf, r); glyph != 0 {
-			return true
-		}
-	}
-	if c.math != nil {
-		if glyph, _ := c.math.GlyphIndex(c.buf, r); glyph != 0 {
-			return true
-		}
-	}
-	return false
+	adv, _ := face.GlyphAdvance(r)
+	return adv
+}
+
+func (c *canvas) measureRune(r rune, size float64) int {
+	return c.measureRuneWidth(r, size).Round()
 }
 
 // measure 是字符串的像素宽（逐字 fallback 字体，忽略 kerning；三种字体都
@@ -260,10 +254,7 @@ func (c *canvas) measureWidth(text string, size float64) fixed.Int26_6 {
 			}
 		}
 		for _, r := range seg.text {
-			if !c.hasGlyph(r) {
-				continue
-			}
-			width += font.MeasureString(c.faceForRune(size, r), string(r))
+			width += c.measureRuneWidth(r, size)
 		}
 	}
 	return width
@@ -355,19 +346,20 @@ func Render(messages []Message, opts Options) ([]byte, error) {
 
 // block 是一条消息排好的版：气泡尺寸、头像、各内容块。
 type block struct {
-	width      int // 含头像列
-	height     int
-	bubbleW    int
-	bubbleH    int
-	bubbleCol  color.RGBA
-	showAvatar bool
-	avatar     image.Image
-	nameColor  color.RGBA
-	header     *headerBlock
-	forward    string
-	forwardW   int
-	reply      *replyBlock
-	textLines  []line
+	width        int // 含头像列
+	height       int
+	bubbleW      int
+	bubbleH      int
+	bubbleCol    color.RGBA
+	showAvatar   bool
+	avatar       image.Image
+	avatarMasked bool
+	nameColor    color.RGBA
+	header       *headerBlock
+	forward      string
+	forwardW     int
+	reply        *replyBlock
+	textLines    []line
 }
 
 type headerBlock struct {
@@ -414,7 +406,7 @@ func (c *canvas) truncateName(name string, maxW int, sizePx float64) string {
 		}
 		cut := false
 		for _, r := range seg.text {
-			advance := c.measureWidth(string(r), sizePx)
+			advance := c.measureRuneWidth(r, sizePx)
 			if (width + advance + ellipsis).Round() > maxW {
 				truncated = true
 				cut = true
@@ -572,6 +564,7 @@ func layoutMessage(c *canvas, msg Message, bubbleCol color.RGBA, innerMax, maxBu
 			blk.avatar = msg.From.Avatar
 		} else {
 			blk.avatar = gradientAvatar(c, msg.From.Name, msg.From.ID, avatarD*scale)
+			blk.avatarMasked = true
 		}
 		if blk.height < avatarD*scale {
 			blk.height = avatarD * scale
@@ -584,7 +577,10 @@ func layoutMessage(c *canvas, msg Message, bubbleCol color.RGBA, innerMax, maxBu
 func drawBlock(c *canvas, blk *block, blockX, blockY, scale int) {
 	bubbleX := blockX + (avatarD+avatarGap)*scale
 	if blk.showAvatar && blk.avatar != nil {
-		avatar := circleMask(blk.avatar, avatarD*scale)
+		avatar := blk.avatar
+		if !blk.avatarMasked {
+			avatar = circleMask(blk.avatar, avatarD*scale)
+		}
 		drawImageAt(c.img, avatar, blockX, blockY+blk.height-avatarD*scale)
 	}
 	bubble := blk.bubbleCol

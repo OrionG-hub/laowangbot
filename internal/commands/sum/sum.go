@@ -458,6 +458,7 @@ type sumService struct {
 	entries map[string]cron.EntryID
 	running map[string]bool
 	client  *bot.Client
+	jobCtx  context.Context
 }
 
 func (s *sumService) read() (sumDB, error) {
@@ -525,12 +526,12 @@ func (s *sumService) readMessages(ctx context.Context, client *bot.Client, chatI
 		}
 		for _, item := range messages {
 			scanned++
+			if id := kit.MessageID(item); id > 0 && (offset == 0 || id < offset) {
+				offset = id
+			}
 			message, ok := item.(*tg.Message)
 			if !ok {
 				continue
-			}
-			if message.ID < offset || offset == 0 {
-				offset = message.ID
 			}
 			if beforeID > 0 && message.ID >= beforeID {
 				continue
@@ -685,11 +686,13 @@ func sumHelp(prefix string) string {
 
 // Register 注册 .sum 及其定时任务。
 func Register(a *app.App) {
-	service := &sumService{a: a, store: kit.NewStore(a, "sum.json", sumDefaults), cron: cron.New(cron.WithParser(sumCronParser)),
+	service := &sumService{a: a, store: kit.NewStore(a, "sum.json", sumDefaults),
+		cron:    cron.New(cron.WithParser(sumCronParser), cron.WithChain(cron.Recover(cron.DefaultLogger))),
 		entries: map[string]cron.EntryID{}, running: map[string]bool{}}
 	a.Registry.AddJob(func(ctx context.Context, client *bot.Client) {
 		service.mu.Lock()
 		service.client = client
+		service.jobCtx = ctx
 		service.mu.Unlock()
 		db, err := service.read()
 		if err != nil {

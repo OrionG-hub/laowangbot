@@ -136,12 +136,15 @@ func (p *Plugin) command(ctx context.Context, a []string, ev api.Event) (string,
 				}
 				t := Task{Cron: c, Bot: bot, Mode: "embyboss", Remark: bot}
 				_ = setRandom(&t, "0-15")
+				p.mu.Unlock()
 				res, e := p.call(ctx, api.Call{Method: "resolve", Target: bot})
+				p.mu.Lock()
 				if e == nil && res.Entity != nil && res.Entity.Name != "" {
 					t.Remark = res.Entity.Name
 				}
 				added = append(added, t)
 			}
+			d = clone(p.db)
 		}
 		n, _ := strconv.ParseUint(d.Seq, 10, 63)
 		for i := range added {
@@ -337,8 +340,11 @@ func (p *Plugin) command(ctx context.Context, a []string, ev api.Event) (string,
 		if len(a) == 1 {
 			start = fmt.Sprintf("🚀 正在获取任务 %s 的保号信息...", a[0])
 		}
-		if e := p.progress(ctx, ev, start); e != nil {
-			return "", fmt.Errorf("无法更新进度: %w", e)
+		p.mu.Unlock()
+		err := p.progress(ctx, ev, start)
+		p.mu.Lock()
+		if err != nil {
+			return "", fmt.Errorf("无法更新进度: %w", err)
 		}
 		return "", p.enqueue(ts, true, len(a) == 1, ev, time.Now())
 	default:

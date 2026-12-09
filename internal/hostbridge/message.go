@@ -53,12 +53,15 @@ func serialize(m *tg.Message) pluginapi.Message {
 			r.ForwardID = "user:" + strconv.FormatInt(p.UserID, 10)
 		}
 	}
-	text := utf16.Encode([]rune(m.Message))
+	var text []uint16
 	for _, v := range m.Entities {
 		switch e := v.(type) {
 		case *tg.MessageEntityTextURL:
 			r.URLs = append(r.URLs, e.URL)
 		case *tg.MessageEntityURL:
+			if text == nil {
+				text = utf16.Encode([]rune(m.Message))
+			}
 			if e.Offset >= 0 && e.Length >= 0 && e.Offset <= len(text) && e.Length <= len(text)-e.Offset {
 				r.URLs = append(r.URLs, string(utf16.Decode(text[e.Offset:e.Offset+e.Length])))
 			}

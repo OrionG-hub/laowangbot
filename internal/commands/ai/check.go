@@ -196,7 +196,10 @@ func providerModels(ctx context.Context, cfg aiConfig, tag string) ([]string, er
 	headers := map[string]string{"User-Agent": ClientUserAgent}
 	switch kind {
 	case "gemini", "local-cliproxy":
-		authenticated, _ := url.Parse(target)
+		authenticated, err := url.Parse(target)
+		if err != nil {
+			return nil, kit.Fail("接口地址无效")
+		}
 		query := authenticated.Query()
 		if !query.Has("key") {
 			query.Set("key", provider.Key)

@@ -382,16 +382,14 @@ func (a *App) handle(ctx context.Context, entities tg.Entities, message tg.Messa
 	if !edited && !a.seen.first(messageKey(bot.PeerID(plain.PeerID), plain.ID), time.Now()) {
 		return
 	}
-	// 能不能解析成命令，决定了丢弃时记录的级别：普通消息经过只是
-	// debug 噪音；操作者输入了命令却没等到回应，就该记在他们真正会看的
-	// 级别上。
-	_, looksLikeCommand := a.Registry.Parse(plain.Message)
 	envelope, converted := bot.Envelope(plain, client.SelfID(), edited, a.peers)
 	// 这条是不是本账号自己写的，这才是命令关卡真正要问的。只看 Out 标志，
 	// 在收藏夹里会答错：和自己的对话没有方向，Telegram 不设这个标志，
 	// 结果在那里输入的每条命令都被当成别人的消息丢掉了。
 	mine := plain.Out || (converted && envelope.SenderID() == client.SelfID())
+	looksLikeCommand := false
 	if mine {
+		_, looksLikeCommand = a.Registry.Parse(plain.Message)
 		a.Logger.Debug("update.outgoing", slog.String("chat", bot.PeerID(plain.PeerID)),
 			slog.Int("message", plain.ID), slog.Bool("command", looksLikeCommand))
 	}

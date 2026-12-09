@@ -180,8 +180,44 @@ func ApplyMask(source image.Image, mask image.Image) *image.RGBA {
 	target := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
 	// 在透明的目标上透过蒙版用 Over 绘制，得到的就是 source 乘以
 	// 蒙版的 alpha，正是想要的结果。
+	if alpha, ok := fastAlphaMask(mask); ok {
+		draw.DrawMask(target, target.Bounds(), source, source.Bounds().Min, alpha, alpha.Bounds().Min, draw.Over)
+		return target
+	}
 	draw.DrawMask(target, target.Bounds(), source, source.Bounds().Min, alphaOf(mask), bounds.Min, draw.Over)
 	return target
+}
+
+func fastAlphaMask(mask image.Image) (*image.Alpha, bool) {
+	switch m := mask.(type) {
+	case *image.Alpha:
+		return m, true
+	case *image.NRGBA:
+		b := m.Bounds()
+		w, h := b.Dx(), b.Dy()
+		a := image.NewAlpha(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			srcRow := m.Pix[y*m.Stride : y*m.Stride+w*4]
+			dstRow := a.Pix[y*a.Stride : y*a.Stride+w]
+			for x := 0; x < w; x++ {
+				dstRow[x] = srcRow[x*4+3]
+			}
+		}
+		return a, true
+	case *image.RGBA:
+		b := m.Bounds()
+		w, h := b.Dx(), b.Dy()
+		a := image.NewAlpha(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			srcRow := m.Pix[y*m.Stride : y*m.Stride+w*4]
+			dstRow := a.Pix[y*a.Stride : y*a.Stride+w]
+			for x := 0; x < w; x++ {
+				dstRow[x] = srcRow[x*4+3]
+			}
+		}
+		return a, true
+	}
+	return nil, false
 }
 
 // alphaMask 把图像的 alpha 通道当作蒙版来用，由 alphaOf 构造。
@@ -206,7 +242,13 @@ func Composite(canvas draw.Image, overlay image.Image, x, y int) {
 // ToRGBA 返回图像的一个可编辑副本。
 func ToRGBA(source image.Image) *image.RGBA {
 	if value, ok := source.(*image.RGBA); ok {
-		return value
+		bounds := value.Bounds()
+		w, h := bounds.Dx(), bounds.Dy()
+		target := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			copy(target.Pix[y*target.Stride:y*target.Stride+w*4], value.Pix[y*value.Stride:y*value.Stride+w*4])
+		}
+		return target
 	}
 	bounds := source.Bounds()
 	target := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))

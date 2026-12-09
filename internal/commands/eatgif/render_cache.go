@@ -589,14 +589,28 @@ func renderPaths(a *app.App, directory, canonical, ext string) (blob, meta strin
 // writeCacheFile 原子地写一个缓存文件：同目录的临时文件改名到位，
 // 同时执行的两条命令绝不能读到写了一半的内容。
 func writeCacheFile(cache string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(cache), 0o700); err != nil {
+	dir := filepath.Dir(cache)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	temporary := cache + ".tmp"
-	if err := os.WriteFile(temporary, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(temporary, cache)
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, cache)
 }
 
 // touchRender 把命中过的成品对挪回「最新」：mtime 就是淘汰的时钟。

@@ -86,8 +86,8 @@ func (f Retrier) Handle(next tg.Invoker) telegram.InvokeFunc {
 			} else {
 				return err
 			}
-			if sleep(ctx, wait) != nil {
-				return err
+			if sleepErr := sleep(ctx, wait); sleepErr != nil {
+				return sleepErr
 			}
 		}
 	}

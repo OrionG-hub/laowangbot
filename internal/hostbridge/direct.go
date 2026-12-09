@@ -25,15 +25,41 @@ func Direct(client func() *bot.Client, capabilities []string) (pluginapi.Host, e
 	}
 	return h, nil
 }
+var errSizeLimit = errors.New("size limit exceeded")
+
+type limitCounter struct {
+	n     int
+	limit int
+}
+
+func (c *limitCounter) Write(p []byte) (int, error) {
+	c.n += len(p)
+	if c.n > c.limit {
+		return 0, errSizeLimit
+	}
+	return len(p), nil
+}
+
+func jsonExceedsLimit(v any, limit int) (bool, error) {
+	// json.Encoder appends a trailing '\n', so allow limit+1 bytes.
+	c := &limitCounter{limit: limit + 1}
+	err := json.NewEncoder(c).Encode(v)
+	if errors.Is(err, errSizeLimit) {
+		return true, nil
+	}
+	return false, err
+}
+
 func (h *directHost) Call(ctx context.Context, q pluginapi.Call) (pluginapi.Result, error) {
 	if !h.allowed[q.Method] {
 		return pluginapi.Result{}, errors.New("capability denied")
 	}
-	data, err := json.Marshal(q)
-	if err != nil {
-		return pluginapi.Result{}, err
+	if len(q.Bytes) > 1<<20 || len(q.Text) > 1<<20 {
+		return pluginapi.Result{}, errors.New("host request too large")
 	}
-	if len(data) > 1<<20 {
+	if tooBig, err := jsonExceedsLimit(q, 1<<20); err != nil {
+		return pluginapi.Result{}, err
+	} else if tooBig {
 		return pluginapi.Result{}, errors.New("host request too large")
 	}
 	if err := ctx.Err(); err != nil {
@@ -55,11 +81,9 @@ func (h *directHost) Call(ctx context.Context, q pluginapi.Call) (pluginapi.Resu
 	if len(result.Bytes) > MaxMedia {
 		return pluginapi.Result{}, errors.New("media exceeds 8 MiB")
 	}
-	data, err = json.Marshal(result)
-	if err != nil {
+	if tooBig, err := jsonExceedsLimit(result, 12<<20); err != nil {
 		return pluginapi.Result{}, err
-	}
-	if len(data) > 12<<20 {
+	} else if tooBig {
 		return pluginapi.Result{}, errors.New("response too large")
 	}
 	return result, nil

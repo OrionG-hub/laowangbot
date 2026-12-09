@@ -75,6 +75,7 @@ type Plugin struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
+	wake       chan struct{}
 	jobs       map[string]*job
 	next       map[string]time.Time
 	HTTP       *http.Client
@@ -91,7 +92,7 @@ func ManifestJSON() string                                                 { ret
 func Open(ctx context.Context, h api.Host, dir string) (api.Plugin, error) { return New(ctx, h, dir) }
 func New(ctx context.Context, h api.Host, dir string) (*Plugin, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	p := &Plugin{host: h, dir: dir, ctx: ctx, cancel: cancel, jobs: map[string]*job{}, next: map[string]time.Time{}, HTTP: &http.Client{Timeout: 20 * time.Second}, Poll: time.Second, ResultWait: 12 * time.Second, db: DB{Seq: "0", Tasks: []Task{}, Notify: Notify{Warning: 7, Danger: 3}}}
+	p := &Plugin{host: h, dir: dir, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), jobs: map[string]*job{}, next: map[string]time.Time{}, HTTP: &http.Client{Timeout: 20 * time.Second}, Poll: time.Second, ResultWait: 12 * time.Second, db: DB{Seq: "0", Tasks: []Task{}, Notify: Notify{Warning: 7, Danger: 3}}}
 	if e := os.MkdirAll(dir, 0700); e != nil {
 		cancel()
 		return nil, e
@@ -196,7 +197,14 @@ func (p *Plugin) enqueue(tasks []Task, manual, single bool, ev api.Event, now ti
 		ctx, cancel := context.WithCancel(p.ctx)
 		p.jobs[t.ID] = &job{task: t, due: due, batch: b, ctx: ctx, cancel: cancel}
 	}
+	p.signalWorker()
 	return nil
+}
+func (p *Plugin) signalWorker() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
 }
 func (p *Plugin) Tick(now time.Time) {
 	p.mu.Lock()
@@ -219,30 +227,55 @@ func (p *Plugin) Tick(now time.Time) {
 }
 func (p *Plugin) worker() {
 	defer p.wg.Done()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
 	for {
-		select {
-		case <-p.ctx.Done():
-			return
-		case <-ticker.C:
-		}
 		p.mu.Lock()
+		now := time.Now()
 		var picked *job
+		var nextDue time.Time
 		for _, j := range p.jobs {
-			if !j.started && (j.ctx.Err() != nil || !time.Now().Before(j.due)) && (picked == nil || j.due.Before(picked.due)) {
-				picked = j
+			if j.started {
+				continue
+			}
+			if j.ctx.Err() != nil || !now.Before(j.due) {
+				if picked == nil || j.due.Before(picked.due) {
+					picked = j
+				}
+			} else if nextDue.IsZero() || j.due.Before(nextDue) {
+				nextDue = j.due
 			}
 		}
 		if picked != nil {
 			picked.started = true
 		}
 		p.mu.Unlock()
-		if picked == nil {
+
+		if picked != nil {
+			result := p.execute(picked.ctx, picked.task)
+			p.finish(picked, result)
 			continue
 		}
-		result := p.execute(picked.ctx, picked.task)
-		p.finish(picked, result)
+
+		if nextDue.IsZero() {
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-p.wake:
+			}
+			continue
+		}
+		wait := time.Until(nextDue)
+		if wait <= 0 {
+			continue
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-p.ctx.Done():
+			timer.Stop()
+			return
+		case <-p.wake:
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
 }
 func (p *Plugin) finish(j *job, r checkResult) {

@@ -43,6 +43,7 @@ func htmlToRichBlocks(input string, depth int) []tg.PageBlockClass {
 	var preLang string
 	var quoteLines []string
 	var quoteExpandable bool
+	var quoteDepth int
 	for index := 0; index < len(lines); {
 		line := lines[index]
 		switch state {
@@ -60,14 +61,14 @@ func htmlToRichBlocks(input string, depth int) []tg.PageBlockClass {
 			preLines = append(preLines, line)
 			index++
 		case richHTMLQuote:
-			if cut, found := cutCloseTag(line, "</blockquote>"); found {
+			if cut, rest, closed := scanQuoteClose(line, &quoteDepth); closed {
 				quoteLines = append(quoteLines, cut)
 				if block := richHTMLQuoteBlock(quoteLines, quoteExpandable, depth); block != nil {
 					parser.blocks = append(parser.blocks, block)
 				}
-				quoteLines, quoteExpandable = nil, false
+				quoteLines, quoteExpandable, quoteDepth = nil, false, 0
 				state = richHTMLNormal
-				lines[index] = line[len(cut)+len("</blockquote>"):]
+				lines[index] = rest
 				continue
 			}
 			quoteLines = append(quoteLines, line)
@@ -89,6 +90,7 @@ func htmlToRichBlocks(input string, depth int) []tg.PageBlockClass {
 			} else {
 				state = richHTMLQuote
 				quoteExpandable = strings.Contains(strings.ToLower(attrs), "expandable")
+				quoteDepth = 1
 			}
 			lines[index] = rest
 		}
@@ -116,12 +118,62 @@ func cutCloseTag(line, tag string) (string, bool) {
 	return "", false
 }
 
+// scanQuoteClose 在引用块内按顺序跟踪嵌套的 <blockquote> 与 </blockquote>，
+// 当最外层引用闭合时返回结束标签前的内容、剩余行内容和 true。
+func scanQuoteClose(line string, depth *int) (before, rest string, closed bool) {
+	pos := 0
+	for pos < len(line) {
+		openIdx := findOpenTag(line[pos:], "blockquote")
+		closeIdx := strings.Index(line[pos:], "</blockquote>")
+		switch {
+		case openIdx >= 0 && (closeIdx < 0 || openIdx < closeIdx):
+			end := strings.IndexByte(line[pos+openIdx:], '>')
+			if end < 0 {
+				return "", "", false
+			}
+			*depth++
+			pos += openIdx + end + 1
+		case closeIdx >= 0:
+			*depth--
+			if *depth <= 0 {
+				cutAt := pos + closeIdx
+				return line[:cutAt], line[cutAt+len("</blockquote>"):], true
+			}
+			pos += closeIdx + len("</blockquote>")
+		default:
+			return "", "", false
+		}
+	}
+	return "", "", false
+}
+
+// findOpenTag 查找下一个合法的 <name...> 开始标签偏移量。
+func findOpenTag(s, name string) int {
+	prefix := "<" + name
+	offset := 0
+	for offset < len(s) {
+		idx := strings.Index(s[offset:], prefix)
+		if idx < 0 {
+			return -1
+		}
+		abs := offset + idx
+		after := s[abs+len(prefix):]
+		if len(after) > 0 && (after[0] == '>' || after[0] == ' ' || after[0] == '\t' || after[0] == '/') {
+			if strings.IndexByte(after, '>') >= 0 {
+				return abs
+			}
+		}
+		offset = abs + len(prefix)
+	}
+	return -1
+}
+
 // splitOpenBlockTag 在行里找第一个 <pre> 或 <blockquote> 开始标签，返回标签前的
 // 文字、标签名、属性和标签后的文字。找不到完整的开始标签时返回 ok=false。
 func splitOpenBlockTag(line string) (before, name, attrs, rest string, ok bool) {
-	pre := strings.Index(line, "<pre")
-	quote := strings.Index(line, "<blockquote")
-	index, name := -1, ""
+	pre := findOpenTag(line, "pre")
+	quote := findOpenTag(line, "blockquote")
+	index := -1
 	switch {
 	case pre >= 0 && (quote < 0 || pre < quote):
 		index, name = pre, "pre"
@@ -136,10 +188,6 @@ func splitOpenBlockTag(line string) (before, name, attrs, rest string, ok bool) 
 		return "", "", "", "", false
 	}
 	attrs = strings.TrimSpace(after[:end])
-	// 标签名后面必须跟空白、> 或 /，不然只是正文里凑巧出现的 "<prexxx"。
-	if attrs != "" && !strings.HasPrefix(after, " ") && !strings.HasPrefix(after, "\t") && !strings.HasPrefix(after, "/") {
-		return "", "", "", "", false
-	}
 	return line[:index], name, strings.TrimSuffix(attrs, "/"), after[end+1:], true
 }
 
@@ -149,7 +197,7 @@ var richHTMLPreLanguagePattern = regexp.MustCompile(`^[a-z0-9_+-]+$`)
 func richHTMLPreLanguage(attrs string) string {
 	for _, field := range strings.Fields(attrs) {
 		if key, value, ok := strings.Cut(field, "="); ok && strings.ToLower(key) == "language" {
-			value = strings.Trim(strings.TrimSpace(value), `"'`)
+			value = html.UnescapeString(strings.Trim(strings.TrimSpace(value), `"'`))
 			value = strings.ToLower(value)
 			if richHTMLPreLanguagePattern.MatchString(value) {
 				return value
@@ -397,7 +445,7 @@ func richInlineHref(attrs string) string {
 	attrs = strings.TrimSpace(attrs)
 	for _, field := range strings.Fields(attrs) {
 		if key, value, ok := strings.Cut(field, "="); ok && strings.ToLower(key) == "href" {
-			value = strings.Trim(strings.TrimSpace(value), `"'`)
+			value = html.UnescapeString(strings.Trim(strings.TrimSpace(value), `"'`))
 			lower := strings.ToLower(value)
 			if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "tg://") {
 				return value

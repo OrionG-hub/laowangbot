@@ -85,21 +85,31 @@ func defaultDB() traceDB {
 
 // Plugin implements api.Plugin.
 type Plugin struct {
-	host api.Host
-	dir  string
-	mu   sync.Mutex
-	db   traceDB
+	host   api.Host
+	dir    string
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	mu     sync.Mutex
+	db     traceDB
 }
 
 // New constructs the plugin and loads its persistent state.
-func New(_ context.Context, host api.Host, dir string) (*Plugin, error) {
-	p := &Plugin{host: host, dir: dir, db: defaultDB()}
+func New(ctx context.Context, host api.Host, dir string) (*Plugin, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	childCtx, cancel := context.WithCancel(ctx)
+	p := &Plugin{host: host, dir: dir, ctx: childCtx, cancel: cancel, db: defaultDB()}
 	p.load()
 	return p, nil
 }
 
 // Close releases plugin resources.
-func (p *Plugin) Close() {}
+func (p *Plugin) Close() {
+	p.cancel()
+	p.wg.Wait()
+}
 
 func (p *Plugin) dbPath() string { return filepath.Join(p.dir, "trace.json") }
 
@@ -186,7 +196,7 @@ func (p *Plugin) handleCommand(ctx context.Context, req api.Request) api.Respons
 		key := "keepLog"
 		name := "保留日志"
 		p.mu.Lock()
-		if args[0] == "big" {
+		if strings.EqualFold(args[0], "big") {
 			key, name = "big", "大号动画"
 			p.db.Config.Big = v
 		} else {
@@ -429,9 +439,19 @@ func (p *Plugin) editAndDelete(ctx context.Context, ev api.Event, text string) {
 	keep := p.db.Config.KeepLog
 	p.mu.Unlock()
 	if !keep {
+		p.wg.Add(1)
 		go func() {
-			time.Sleep(10 * time.Second)
-			_, _ = p.host.Call(context.Background(), api.Call{
+			defer p.wg.Done()
+			timer := time.NewTimer(10 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-timer.C:
+			}
+			delCtx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
+			defer cancel()
+			_, _ = p.host.Call(delCtx, api.Call{
 				Method: "delete", Target: ev.ChatID, IDs: []int{ev.MessageID},
 			})
 		}()

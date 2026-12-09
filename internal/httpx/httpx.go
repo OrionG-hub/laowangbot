@@ -235,12 +235,15 @@ func Download(ctx context.Context, request Request, dst io.Writer) (int64, error
 	if resp.ContentLength > limit {
 		return 0, ErrTooLarge
 	}
-	n, err := io.CopyBuffer(dst, io.LimitReader(resp.Body, limit+1), make([]byte, 32<<10))
+	n, err := io.CopyBuffer(dst, io.LimitReader(resp.Body, limit), make([]byte, 32<<10))
 	if err != nil {
 		return n, err
 	}
-	if n > limit {
-		return n, ErrTooLarge
+	if n == limit {
+		var extra [1]byte
+		if extraN, _ := resp.Body.Read(extra[:]); extraN > 0 {
+			return n, ErrTooLarge
+		}
 	}
 	return n, nil
 }

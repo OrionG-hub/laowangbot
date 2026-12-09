@@ -78,8 +78,32 @@ func (s *yvluService) renderLocal(ctx context.Context, inv *command.Invocation, 
 // nameEmojiImages 给名字类文本（作者名、标签、转发 label、回复名）里的
 // Unicode 表情配图：字体画不出的 emoji 段去 Twemoji 拉图（CC-BY 4.0），
 // 渲染时画成图；下载失败的段没有图，退回按字画（与之前一致）。
-// 成功下载的图常驻内存缓存，同一表情只拉一次。
-var twemojiCache sync.Map // segment string -> image.Image
+// 成功下载的图保存在有界内存缓存中，同一表情只拉一次。
+const maxTwemojiCache = 128
+
+var twemojiCache struct {
+	mu    sync.RWMutex
+	items map[string]image.Image
+}
+
+func loadTwemojiCache(segment string) (image.Image, bool) {
+	twemojiCache.mu.RLock()
+	img, ok := twemojiCache.items[segment]
+	twemojiCache.mu.RUnlock()
+	return img, ok
+}
+
+func storeTwemojiCache(segment string, img image.Image) {
+	twemojiCache.mu.Lock()
+	if twemojiCache.items == nil {
+		twemojiCache.items = make(map[string]image.Image, 32)
+	}
+	if len(twemojiCache.items) >= maxTwemojiCache {
+		clear(twemojiCache.items)
+	}
+	twemojiCache.items[segment] = img
+	twemojiCache.mu.Unlock()
+}
 
 func (s *yvluService) nameEmojiImages(ctx context.Context, messages []render.Message) map[string]image.Image {
 	seen := map[string]bool{}
@@ -139,8 +163,8 @@ func emojiNeedsImage(segment string) bool {
 }
 
 func (s *yvluService) twemojiImage(ctx context.Context, segment string) image.Image {
-	if img, ok := twemojiCache.Load(segment); ok {
-		return img.(image.Image)
+	if img, ok := loadTwemojiCache(segment); ok {
+		return img
 	}
 	url := "https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/" + render.TwemojiFileName(segment) + ".png"
 	response, err := httpx.Do(ctx, httpx.Request{Method: "GET", URL: url, Timeout: 15 * time.Second, MaxBytes: 1 << 20})
@@ -151,7 +175,7 @@ func (s *yvluService) twemojiImage(ctx context.Context, segment string) image.Im
 	if err != nil {
 		return nil
 	}
-	twemojiCache.Store(segment, img)
+	storeTwemojiCache(segment, img)
 	return img
 }
 
@@ -171,7 +195,11 @@ func toRenderMessage(item quoteMessage, images map[string]image.Image) render.Me
 		TagRole:    item.SenderTagRole,
 	}
 	if item.From.Photo != nil {
-		msg.From.Avatar = decodeDataURL(item.From.Photo.URL)
+		if item.From.Photo.img != nil {
+			msg.From.Avatar = item.From.Photo.img
+		} else {
+			msg.From.Avatar = decodeDataURL(item.From.Photo.URL)
+		}
 	}
 	if item.Forward != nil {
 		msg.Forward = item.Forward.Label

@@ -201,33 +201,46 @@ func (c *canvas) close() {
 
 // background 是左上到右下的三段渐变（同 v2 的 createLinearGradient）。
 func (c *canvas) background() {
-	stops := []struct {
-		at    float64
-		color color.RGBA
-	}{{0, hex(0x071927)}, {0.58, hex(0x071520)}, {1, hex(0x05111a)}}
-	length := float64(width*width + height*height)
+	c0, c1, c2 := hex(0x071927), hex(0x071520), hex(0x05111a)
+	const stop1 = 0.58
+	invLen := 1.0 / float64(width*width+height*height)
+	invStop1 := 1.0 / stop1
+	invStop2 := 1.0 / (1.0 - stop1)
+	pix := c.img.Pix
+	stride := c.img.Stride
 	for y := 0; y < height; y++ {
+		yTerm := float64(y) * height
+		row := pix[y*stride : y*stride+width*4]
 		for x := 0; x < width; x++ {
-			t := (float64(x)*width + float64(y)*height) / length
-			index := 1
-			for index < len(stops)-1 && t > stops[index].at {
-				index++
+			t := (float64(x)*width + yTerm) * invLen
+			var r, g, b uint8
+			if t <= stop1 {
+				k := t * invStop1
+				r = uint8(float64(c0.R) + (float64(c1.R)-float64(c0.R))*k)
+				g = uint8(float64(c0.G) + (float64(c1.G)-float64(c0.G))*k)
+				b = uint8(float64(c0.B) + (float64(c1.B)-float64(c0.B))*k)
+			} else {
+				k := (t - stop1) * invStop2
+				r = uint8(float64(c1.R) + (float64(c2.R)-float64(c1.R))*k)
+				g = uint8(float64(c1.G) + (float64(c2.G)-float64(c1.G))*k)
+				b = uint8(float64(c1.B) + (float64(c2.B)-float64(c1.B))*k)
 			}
-			from, to := stops[index-1], stops[index]
-			k := (t - from.at) / (to.at - from.at)
-			mix := func(a, b uint8) uint8 { return uint8(float64(a) + (float64(b)-float64(a))*k) }
-			c.img.SetRGBA(x, y, color.RGBA{R: mix(from.color.R, to.color.R), G: mix(from.color.G, to.color.G), B: mix(from.color.B, to.color.B), A: 255})
+			off := x * 4
+			row[off] = r
+			row[off+1] = g
+			row[off+2] = b
+			row[off+3] = 255
 		}
 	}
 }
 
 func (c *canvas) grid() {
-	tone := withAlpha(color.RGBA{R: 39, G: 103, B: 139, A: 255}, 0.14)
+	tone := image.NewUniform(withAlpha(color.RGBA{R: 39, G: 103, B: 139, A: 255}, 0.14))
 	for x := 48; x < width; x += 64 {
-		c.line(float64(x), 48, float64(x), height-48, 1, tone)
+		draw.Draw(c.img, image.Rect(x, 48, x+1, height-48), tone, image.Point{}, draw.Over)
 	}
 	for y := 48; y < height; y += 64 {
-		c.line(48, float64(y), width-48, float64(y), 1, tone)
+		draw.Draw(c.img, image.Rect(48, y, width-48, y+1), tone, image.Point{}, draw.Over)
 	}
 }
 

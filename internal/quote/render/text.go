@@ -140,9 +140,9 @@ func (c *canvas) buildCells(text string, entities []Entity, sizePx float64, emoj
 			}
 		}
 		if kind == cellSpace {
-			cl.width = c.measure(" ", sizePx)
+			cl.width = c.measureRune(' ', sizePx)
 		} else {
-			cl.width = c.measure(string(r), sizePx)
+			cl.width = c.measureRune(r, sizePx)
 		}
 		cells = append(cells, cl)
 		index++
@@ -419,6 +419,7 @@ func (c *canvas) drawItalicRun(x, yTop int, ln line, run []cell, runWidth int, s
 // 没有的跳过）。
 func (c *canvas) drawRunes(img *image.RGBA, text string, x, baseline int, sizePx float64, tint color.RGBA, bold bool) {
 	cursor := x
+	src := image.NewUniform(tint)
 	for _, seg := range splitSegments(text) {
 		if seg.emoji {
 			size := int(sizePx + 0.5)
@@ -431,7 +432,7 @@ func (c *canvas) drawRunes(img *image.RGBA, text string, x, baseline int, sizePx
 					bounds := fitted.Bounds()
 					bottom := baseline + int(sizePx*0.2)
 					rect := image.Rect(cursor, bottom-bounds.Dy(), cursor+bounds.Dx(), bottom)
-					draw.DrawMask(img, rect, image.NewUniform(tint), image.Point{}, fitted, bounds.Min, draw.Over)
+					draw.DrawMask(img, rect, src, image.Point{}, fitted, bounds.Min, draw.Over)
 					cursor += size
 					continue
 				}
@@ -446,22 +447,21 @@ func (c *canvas) drawRunes(img *image.RGBA, text string, x, baseline int, sizePx
 			}
 		}
 		for _, r := range seg.text {
-			if !c.hasGlyph(r) {
+			face, ok := c.resolveRuneFace(sizePx, r)
+			if !ok || face == nil {
 				continue
 			}
-			face := c.faceForRune(sizePx, r)
-			if face == nil {
-				continue
-			}
+			s := string(r)
 			dot := fixed.Point26_6{X: fixed.I(cursor), Y: fixed.I(baseline)}
-			drawer := font.Drawer{Dst: img, Src: image.NewUniform(tint), Face: face, Dot: dot}
-			drawer.DrawString(string(r))
+			drawer := font.Drawer{Dst: img, Src: src, Face: face, Dot: dot}
+			drawer.DrawString(s)
 			if bold {
 				drawer.Dot = dot
 				drawer.Dot.X += fixed.I(1)
-				drawer.DrawString(string(r))
+				drawer.DrawString(s)
 			}
-			cursor += c.measure(string(r), sizePx)
+			adv, _ := face.GlyphAdvance(r)
+			cursor += adv.Round()
 		}
 	}
 }

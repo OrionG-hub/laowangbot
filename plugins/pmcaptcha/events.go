@@ -30,21 +30,19 @@ func (p *Plugin) event(ctx context.Context, ev api.Event) error {
 		if !p.config.Initiative || p.states[id] != nil || p.outgoing[fmt.Sprintf("%d:%d", id, ev.MessageID)].After(time.Now()) || (has(p.data.Failed, id) && !p.config.InitiativeFailed) {
 			return nil
 		}
-	}
-	r, e := p.info(ctx, id)
-	if e != nil {
-		return e
-	}
-	if r.Entity.Bot || r.Entity.Self {
-		return nil
-	}
-	if ev.Out {
 		verified := has(p.data.Verified, id)
 		white := slices.Contains(p.data.Whitelist, id)
-		if (!verified && !white) || (verified && !white && contains(p.config.Pass, "wl")) || has(p.data.Failed, id) {
-			return p.pass(ctx, id, r.Entity, false)
+		if !((!verified && !white) || (verified && !white && contains(p.config.Pass, "wl")) || has(p.data.Failed, id)) {
+			return nil
 		}
-		return nil
+		r, e := p.info(ctx, id)
+		if e != nil {
+			return e
+		}
+		if r.Entity.Bot || r.Entity.Self {
+			return nil
+		}
+		return p.pass(ctx, id, r.Entity, false)
 	}
 	if !ev.SenderIsUser || slices.Contains(p.data.Whitelist, id) {
 		return nil
@@ -53,6 +51,13 @@ func (p *Plugin) event(ctx context.Context, ev api.Event) error {
 		return errors.Join(p.restrict(ctx, id), p.reply(ctx, id, ev.Text, ev.MessageID))
 	}
 	if has(p.data.Verified, id) {
+		return nil
+	}
+	r, e := p.info(ctx, id)
+	if e != nil {
+		return e
+	}
+	if r.Entity.Bot || r.Entity.Self {
 		return nil
 	}
 	if e = p.normalize(ctx); e != nil {

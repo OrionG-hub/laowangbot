@@ -156,9 +156,33 @@ func (c *PeerCache) RememberChats(chats []tg.ChatClass) {
 	}
 }
 
+const (
+	maxPeerUsers    = 50000
+	maxPeerChannels = 20000
+	maxPeerChats    = 10000
+)
+
+func evictPeerMap[V any](m map[int64]*V, limit int) {
+	if len(m) < limit {
+		return
+	}
+	drop := limit / 10
+	if drop < 1 {
+		drop = 1
+	}
+	for k := range m {
+		delete(m, k)
+		drop--
+		if drop == 0 {
+			break
+		}
+	}
+}
+
 func (c *PeerCache) rememberUser(user *tg.User) {
 	info := c.users[user.ID]
 	if info == nil {
+		evictPeerMap(c.users, maxPeerUsers)
 		info = &UserInfo{ID: user.ID}
 		c.users[user.ID] = info
 	}
@@ -196,6 +220,7 @@ func (c *PeerCache) rememberUser(user *tg.User) {
 func (c *PeerCache) rememberChannel(channel *tg.Channel) {
 	info := c.channels[channel.ID]
 	if info == nil {
+		evictPeerMap(c.channels, maxPeerChannels)
 		info = &ChannelInfo{ID: channel.ID}
 		c.channels[channel.ID] = info
 	}
@@ -220,6 +245,7 @@ func (c *PeerCache) rememberChannel(channel *tg.Channel) {
 func (c *PeerCache) rememberChat(chat *tg.Chat) {
 	info := c.chats[chat.ID]
 	if info == nil {
+		evictPeerMap(c.chats, maxPeerChats)
 		info = &ChatInfo{ID: chat.ID}
 		c.chats[chat.ID] = info
 	}

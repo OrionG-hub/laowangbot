@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -19,7 +20,9 @@ import (
 
 // Register 注册 .keyword，并挂上看别人消息的监听者。
 func Register(a *app.App) {
-	s := newService(kit.NewStore(a, "keyword.json", defaults), a.Logger, afterDelay, trackNoop)
+	delayer := newDelayer()
+	a.OnClose(delayer.close)
+	s := newService(kit.NewStore(a, "keyword.json", defaults), a.Logger, delayer.after, trackNoop)
 	a.OnForeign(s.offer)
 	a.Registry.Register(&command.Command{Name: "keyword", Description: "设置关键词自动回复",
 		Usage: "[任务|list|rm|alias]", Help: help, Handle: s.command})
@@ -321,9 +324,63 @@ func isNumericID(value string) bool {
 	return isDigits(strings.TrimPrefix(value, "-"))
 }
 
-// afterDelay 延时执行 run；laowangbot 没有 Registry.After，用 time.AfterFunc 代替。
-func afterDelay(delay time.Duration, run func(context.Context)) {
-	time.AfterFunc(delay, func() { run(context.Background()) })
+type delayer struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	closed bool
+	timers map[*time.Timer]struct{}
+	sem    chan struct{}
+}
+
+func newDelayer() *delayer {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &delayer{
+		ctx:    ctx,
+		cancel: cancel,
+		timers: map[*time.Timer]struct{}{},
+		sem:    make(chan struct{}, 16),
+	}
+}
+
+func (d *delayer) after(delay time.Duration, run func(context.Context)) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	var t *time.Timer
+	t = time.AfterFunc(delay, func() {
+		d.mu.Lock()
+		delete(d.timers, t)
+		closed := d.closed
+		d.mu.Unlock()
+		if closed || d.ctx.Err() != nil {
+			return
+		}
+		select {
+		case d.sem <- struct{}{}:
+			defer func() { <-d.sem }()
+		case <-d.ctx.Done():
+			return
+		}
+		defer func() { _ = recover() }()
+		run(d.ctx)
+	})
+	d.timers[t] = struct{}{}
+	d.mu.Unlock()
+}
+
+func (d *delayer) close() {
+	d.mu.Lock()
+	d.closed = true
+	timers := d.timers
+	d.timers = nil
+	d.mu.Unlock()
+	d.cancel()
+	for t := range timers {
+		t.Stop()
+	}
 }
 
 // trackNoop 总是允许执行；laowangbot 没有 Registry.Track，延时删除不做维护期护栏。

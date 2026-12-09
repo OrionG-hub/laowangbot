@@ -84,7 +84,17 @@ func SampleResources(ctx context.Context, root string, window time.Duration) Res
 	elapsed := time.Since(started)
 	result := Resources{OS: osRelease(), Disk: diskUsage(root)}
 	if cpuOK && cpuAfterOK && totalAfter > totalBefore {
-		busy := float64((totalAfter-totalBefore)-(idleAfter-idleBefore)) / float64(totalAfter-totalBefore)
+		totalDelta := totalAfter - totalBefore
+		var busyTicks uint64
+		if idleAfter >= idleBefore {
+			idleDelta := idleAfter - idleBefore
+			if totalDelta > idleDelta {
+				busyTicks = totalDelta - idleDelta
+			}
+		} else {
+			busyTicks = totalDelta
+		}
+		busy := float64(busyTicks) / float64(totalDelta)
 		result.SystemCPU, result.HasCPU = max(0, min(100, busy*100)), true
 	}
 	if elapsed > 0 {

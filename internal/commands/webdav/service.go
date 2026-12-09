@@ -181,7 +181,14 @@ func (s *service) configure(ctx context.Context, r *request) error {
 		return errors.New("为避免泄露配置，只能在收藏夹中配置 WebDAV")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			s.mu.Unlock()
+		}
+	}
+	defer unlock()
 	if s.active != nil {
 		return errors.New("上传过程中不能修改配置，请等待完成")
 	}
@@ -202,7 +209,9 @@ func (s *service) configure(ctx context.Context, r *request) error {
 		if c.MaxFileMiB == 0 {
 			limit = "不限（保留本机磁盘保护）"
 		}
-		return r.edit(ctx, "🔐 <b>WebDAV 配置</b>\n地址："+command.Escape(c.URL)+"\n用户名："+command.Escape(c.Username)+"\n密码："+password+"\n上传模式："+command.Escape(mode)+"\n单文件上限："+limit+"\n\n"+command.Code(r.prefix+"dav config url https://example.com/dav")+"\n"+command.Code(r.prefix+"dav config user 用户名")+"\n"+command.Code(r.prefix+"dav config pass 密码")+"\n"+command.Code(r.prefix+"dav config limit 0")+"\n\n"+command.Code(r.prefix+"dav config mode webdav")+"\n普通 WebDAV（默认）：整文件上传，受服务端及 CDN 大小限制。\n"+command.Code(r.prefix+"dav config mode clouddrive")+"\nCloudDrive：HTTP 按 80 MB 分片，需支持分片续写；无需 Token。\n两种模式均使用 WebDAV 账号密码；CDN 需放行 WebDAV 请求并关闭该路径的人机验证。\n"+command.Code(r.prefix+"dav test")+" 只读检查连接。\n保存立即生效；凭据经 Telegram 云聊天传输，隐藏命令不能保证清除其他客户端缓存。")
+		summary := "🔐 <b>WebDAV 配置</b>\n地址：" + command.Escape(c.URL) + "\n用户名：" + command.Escape(c.Username) + "\n密码：" + password + "\n上传模式：" + command.Escape(mode) + "\n单文件上限：" + limit + "\n\n" + command.Code(r.prefix+"dav config url https://example.com/dav") + "\n" + command.Code(r.prefix+"dav config user 用户名") + "\n" + command.Code(r.prefix+"dav config pass 密码") + "\n" + command.Code(r.prefix+"dav config limit 0") + "\n\n" + command.Code(r.prefix+"dav config mode webdav") + "\n普通 WebDAV（默认）：整文件上传，受服务端及 CDN 大小限制。\n" + command.Code(r.prefix+"dav config mode clouddrive") + "\nCloudDrive：HTTP 按 80 MB 分片，需支持分片续写；无需 Token。\n两种模式均使用 WebDAV 账号密码；CDN 需放行 WebDAV 请求并关闭该路径的人机验证。\n" + command.Code(r.prefix+"dav test") + " 只读检查连接。\n保存立即生效；凭据经 Telegram 云聊天传输，隐藏命令不能保证清除其他客户端缓存。"
+		unlock()
+		return r.edit(ctx, summary)
 	}
 	if value == "" {
 		return errors.New("配置值不能为空")
@@ -264,6 +273,7 @@ func (s *service) configure(ctx context.Context, r *request) error {
 	if field == "cdtoken" {
 		field = "CloudDrive Token（不回显）"
 	}
+	unlock()
 	return r.edit(ctx, "✅ 已保存 "+field+"，无需重启。")
 }
 func (s *service) list(ctx context.Context, r *request) error {

@@ -225,11 +225,23 @@ func ipLink(value string) bool {
 // 返回新的正文、实体，以及是否有改动（有改动时不该再生成链接预览）。
 func redactMessage(text string, entities []tg.MessageEntityClass) (string, []tg.MessageEntityClass, bool) {
 	items := ipReplacements(text, CurrentIPPolicy())
+	if len(items) == 0 && len(entities) == 0 {
+		return text, entities, false
+	}
 	masked, changed := applyIPReplacements(text, items)
 	type shift struct{ start, end, length int }
-	shifts := make([]shift, len(items))
-	for index, item := range items {
-		shifts[index] = shift{start: utf16Len(text[:item.start]), end: utf16Len(text[:item.end]), length: utf16Len(item.value)}
+	var shifts []shift
+	if len(items) > 0 {
+		shifts = make([]shift, len(items))
+		bytePos, utf16Pos := 0, 0
+		for index, item := range items {
+			utf16Pos += utf16Len(text[bytePos:item.start])
+			startUTF16 := utf16Pos
+			utf16Pos += utf16Len(text[item.start:item.end])
+			endUTF16 := utf16Pos
+			bytePos = item.end
+			shifts[index] = shift{start: startUTF16, end: endUTF16, length: utf16Len(item.value)}
+		}
 	}
 	position := func(offset int, end bool) int {
 		moved := 0
@@ -248,7 +260,7 @@ func redactMessage(text string, entities []tg.MessageEntityClass) (string, []tg.
 		}
 		return offset + moved
 	}
-	units := utf16.Encode([]rune(text))
+	var units []uint16
 	var kept []tg.MessageEntityClass
 	for _, entity := range entities {
 		offset, length := entity.GetOffset(), entity.GetLength()
@@ -259,6 +271,9 @@ func redactMessage(text string, entities []tg.MessageEntityClass) (string, []tg.
 				continue
 			}
 		case *tg.MessageEntityURL:
+			if units == nil {
+				units = utf16.Encode([]rune(text))
+			}
 			if offset >= 0 && offset+length <= len(units) && ipLink(string(utf16.Decode(units[offset:offset+length]))) {
 				changed = true
 				continue
@@ -336,6 +351,9 @@ func redactRequest(input bin.Encoder) bin.Encoder {
 		copied := *request
 		message, entities, changed := redactMessage(request.Message, request.Entities)
 		copied.Message, copied.Entities = message, entities
+		if rich, ok := request.GetRichMessage(); ok {
+			copied.SetRichMessage(redactInputRichMessage(rich))
+		}
 		if changed {
 			// 远程生成的链接预览可能带出正文里已经遮掉的内容。
 			copied.NoWebpage = true
@@ -345,6 +363,9 @@ func redactRequest(input bin.Encoder) bin.Encoder {
 		copied := *request
 		message, entities, changed := redactMessage(request.Message, request.Entities)
 		copied.Message, copied.Entities = message, entities
+		if rich, ok := request.GetRichMessage(); ok {
+			copied.SetRichMessage(redactInputRichMessage(rich))
+		}
 		if changed {
 			copied.NoWebpage = true
 		}
@@ -368,4 +389,211 @@ func redactRequest(input bin.Encoder) bin.Encoder {
 		return &copied
 	}
 	return input
+}
+
+func redactInputRichMessage(rich tg.InputRichMessageClass) tg.InputRichMessageClass {
+	msg, ok := rich.(*tg.InputRichMessage)
+	if !ok || msg == nil {
+		return rich
+	}
+	copied := *msg
+	copied.Blocks = redactRichBlocks(msg.Blocks)
+	return &copied
+}
+
+func redactRichBlocks(blocks []tg.PageBlockClass) []tg.PageBlockClass {
+	if len(blocks) == 0 {
+		return blocks
+	}
+	out := make([]tg.PageBlockClass, len(blocks))
+	for i, block := range blocks {
+		out[i] = redactRichBlock(block)
+	}
+	return out
+}
+
+func redactRichBlock(block tg.PageBlockClass) tg.PageBlockClass {
+	switch v := block.(type) {
+	case *tg.PageBlockParagraph:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockHeading1:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockHeading2:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockHeading3:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockHeading4:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockHeading5:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockHeading6:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockTitle:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockSubtitle:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockHeader:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockSubheader:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockKicker:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockFooter:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockPreformatted:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.PageBlockBlockquote:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		c.Caption = redactRichText(v.Caption)
+		return &c
+	case *tg.PageBlockPullquote:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		c.Caption = redactRichText(v.Caption)
+		return &c
+	case *tg.PageBlockBlockquoteBlocks:
+		c := *v
+		c.Blocks = redactRichBlocks(v.Blocks)
+		c.Caption = redactRichText(v.Caption)
+		return &c
+	case *tg.PageBlockDetails:
+		c := *v
+		c.Title = redactRichText(v.Title)
+		c.Blocks = redactRichBlocks(v.Blocks)
+		return &c
+	case *tg.PageBlockList:
+		c := *v
+		c.Items = make([]tg.PageListItemClass, len(v.Items))
+		for i, item := range v.Items {
+			switch entry := item.(type) {
+			case *tg.PageListItemText:
+				ec := *entry
+				ec.Text = redactRichText(entry.Text)
+				c.Items[i] = &ec
+			case *tg.PageListItemBlocks:
+				ec := *entry
+				ec.Blocks = redactRichBlocks(entry.Blocks)
+				c.Items[i] = &ec
+			default:
+				c.Items[i] = item
+			}
+		}
+		return &c
+	case *tg.PageBlockOrderedList:
+		c := *v
+		c.Items = make([]tg.PageListOrderedItemClass, len(v.Items))
+		for i, item := range v.Items {
+			switch entry := item.(type) {
+			case *tg.PageListOrderedItemText:
+				ec := *entry
+				ec.Text = redactRichText(entry.Text)
+				c.Items[i] = &ec
+			case *tg.PageListOrderedItemBlocks:
+				ec := *entry
+				ec.Blocks = redactRichBlocks(entry.Blocks)
+				c.Items[i] = &ec
+			default:
+				c.Items[i] = item
+			}
+		}
+		return &c
+	case *tg.PageBlockTable:
+		c := *v
+		c.Title = redactRichText(v.Title)
+		c.Rows = make([]tg.PageTableRow, len(v.Rows))
+		for i, row := range v.Rows {
+			rc := row
+			rc.Cells = make([]tg.PageTableCell, len(row.Cells))
+			for j, cell := range row.Cells {
+				cc := cell
+				cc.Text = redactRichText(cell.Text)
+				rc.Cells[j] = cc
+			}
+			c.Rows[i] = rc
+		}
+		return &c
+	}
+	return block
+}
+
+func redactRichText(text tg.RichTextClass) tg.RichTextClass {
+	switch v := text.(type) {
+	case nil, *tg.TextEmpty:
+		return text
+	case *tg.TextPlain:
+		masked := MaskIPs(v.Text)
+		if masked == v.Text {
+			return text
+		}
+		return &tg.TextPlain{Text: masked}
+	case *tg.TextConcat:
+		c := *v
+		c.Texts = make([]tg.RichTextClass, len(v.Texts))
+		for i, part := range v.Texts {
+			c.Texts[i] = redactRichText(part)
+		}
+		return &c
+	case *tg.TextBold:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.TextItalic:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.TextUnderline:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.TextStrike:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.TextFixed:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.TextSpoiler:
+		c := *v
+		c.Text = redactRichText(v.Text)
+		return &c
+	case *tg.TextURL:
+		inner := redactRichText(v.Text)
+		if ipLink(v.URL) {
+			return inner
+		}
+		c := *v
+		c.Text = inner
+		return &c
+	}
+	return text
 }

@@ -79,10 +79,7 @@ func Register(a *app.App) {
 				if !newer(a.Version, latest.TagName) {
 					return inv.Edit(ctx, "<b>已是最新版本</b>\n当前："+command.Code(kit.Version(a))+"\n最新："+command.Code(latest.TagName))
 				}
-				notes := strings.TrimSpace(latest.Body)
-				if len(notes) > 800 {
-					notes = notes[:800] + "…"
-				}
+				notes := kit.TruncateRunes(strings.TrimSpace(latest.Body), 800)
 				text := "<b>发现新版本</b>\n当前：" + command.Code(kit.Version(a)) + "\n最新：" + command.Code(latest.TagName) + "\n执行 " + command.Code(inv.Prefix+"update run") + " 安装。"
 				if notes != "" {
 					text += "\n\n<blockquote expandable>" + command.Escape(notes) + "</blockquote>"

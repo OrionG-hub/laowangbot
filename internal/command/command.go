@@ -183,7 +183,10 @@ func (r *Registry) Register(commands ...*Command) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, command := range commands {
-		if command == nil || !commandName.MatchString(command.Name) {
+		if command == nil {
+			panic("nil command")
+		}
+		if !commandName.MatchString(command.Name) {
 			panic(fmt.Sprintf("invalid command %q", command.Name))
 		}
 		if _, exists := r.commands[command.Name]; exists {
@@ -291,22 +294,23 @@ type Route struct {
 // 单个词的别名永远不会盖住同名的真实命令，MiBox 也是这个规则；
 // 多个词的别名可以以命令名开头。
 func (r *Registry) Parse(text string) (Route, bool) {
-	prefixes := r.Prefixes()
+	r.mu.RLock()
 	prefix, matched := "", false
-	for _, candidate := range prefixes {
+	for _, candidate := range r.prefixes {
 		if strings.HasPrefix(text, candidate) && (!matched || len(candidate) > len(prefix)) {
 			prefix, matched = candidate, true
 		}
 	}
 	if !matched {
+		r.mu.RUnlock()
 		return Route{}, false
 	}
 	body := text[len(prefix):]
 	parts := strings.FieldsFunc(strings.TrimFunc(body, isSpace), isSpace)
 	if len(parts) == 0 {
+		r.mu.RUnlock()
 		return Route{}, false
 	}
-	r.mu.RLock()
 	aliases := r.aliases
 	_, isCommand := r.commands[parts[0]]
 	r.mu.RUnlock()
@@ -458,10 +462,15 @@ func (r *Registry) run(ctx context.Context, client *bot.Client, message, trigger
 			runCtx, cancel = context.WithTimeout(live, command.Timeout)
 		}
 		defer cancel()
+		notify := func(text string) {
+			notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			_ = inv.EditText(notifyCtx, text)
+		}
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				inv.Log.Error("command.panic", slog.Any("panic", recovered))
-				_ = inv.EditText(context.WithoutCancel(ctx), "命令执行时发生内部错误")
+				notify("命令执行时发生内部错误")
 			}
 		}()
 		started := time.Now()
@@ -482,10 +491,10 @@ func (r *Registry) run(ctx context.Context, client *bot.Client, message, trigger
 		case ctx.Err() != nil:
 		case errors.Is(err, context.DeadlineExceeded):
 			inv.Log.Warn("command.timeout", slog.String("chat", message.ChatID))
-			_ = inv.EditText(context.WithoutCancel(ctx), "命令执行超时")
+			notify("命令执行超时")
 		default:
 			inv.Log.Error("command.failed", slog.String("chat", message.ChatID), slog.Int("message", message.ID), slog.String("error", err.Error()))
-			_ = inv.EditText(context.WithoutCancel(ctx), "命令执行失败："+Brief(err))
+			notify("命令执行失败：" + Brief(err))
 		}
 	}()
 }
@@ -515,8 +524,8 @@ func Brief(err error) string {
 	if errors.Is(err, bot.ErrUnaddressablePeer) {
 		return "无法定位目标会话"
 	}
-	if len(text) > 80 {
-		text = text[:80]
+	if runes := []rune(text); len(runes) > 80 {
+		text = string(runes[:80])
 	}
 	return text
 }

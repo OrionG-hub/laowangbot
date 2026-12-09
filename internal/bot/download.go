@@ -46,10 +46,12 @@ type dcConnection struct {
 // 握手便宜得多。
 func (c *Client) mediaDC(ctx context.Context, dcID int) (*tg.Client, error) {
 	c.dcMu.Lock()
-	defer c.dcMu.Unlock()
 	if held, ok := c.dcConns[dcID]; ok {
+		c.dcMu.Unlock()
 		return held.api, nil
 	}
+	c.dcMu.Unlock()
+
 	dial, cancel := context.WithTimeout(ctx, dcConnectTimeout)
 	defer cancel()
 	invoker, err := c.tg.DC(dial, dcID, 1)
@@ -57,10 +59,18 @@ func (c *Client) mediaDC(ctx context.Context, dcID int) (*tg.Client, error) {
 		return nil, fmt.Errorf("connect to DC %d: %w", dcID, err)
 	}
 	api := tg.NewClient(invoker)
+
+	c.dcMu.Lock()
+	if held, ok := c.dcConns[dcID]; ok {
+		c.dcMu.Unlock()
+		_ = invoker.Close()
+		return held.api, nil
+	}
 	if c.dcConns == nil {
 		c.dcConns = map[int]*dcConnection{}
 	}
 	c.dcConns[dcID] = &dcConnection{api: api, closer: invoker}
+	c.dcMu.Unlock()
 	return api, nil
 }
 

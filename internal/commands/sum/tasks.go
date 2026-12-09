@@ -431,6 +431,7 @@ func (s *sumService) register(task sumTask) error {
 func (s *sumService) fire(id string) {
 	s.mu.Lock()
 	client := s.client
+	parent := s.jobCtx
 	if s.running[id] || client == nil {
 		s.mu.Unlock()
 		return
@@ -452,7 +453,10 @@ func (s *sumService) fire(id string) {
 	if task == nil || task.Disabled {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
 	defer cancel()
 	err = s.push(ctx, client, *task)
 	target := pushTarget(db, *task)

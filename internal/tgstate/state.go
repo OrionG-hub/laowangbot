@@ -32,14 +32,22 @@ type document struct {
 	Users    map[string]int64 `json:"userHashes"`
 }
 
+const (
+	maxUserHashes = 50000
+	maxChanHashes = 20000
+)
+
 // State 基于一个 JSON 文件实现 updates.StateStorage、
 // updates.ChannelAccessHasher 和 updates.UserAccessHasher。
 type State struct {
-	path  string
-	mu    sync.Mutex
-	doc   document
-	dirty bool
-	timer *time.Timer
+	path           string
+	mu             sync.Mutex
+	flushMu        sync.Mutex
+	doc            document
+	dirty          bool
+	flushScheduled bool
+	closed         bool
+	timer          *time.Timer
 }
 
 // Open 加载文件；文件不存在就从空状态开始。
@@ -70,50 +78,125 @@ func Open(path string) (*State, error) {
 // Close 把尚未写入的改动写到磁盘。
 func (s *State) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.closed = true
+	s.flushScheduled = false
 	if s.timer != nil {
 		s.timer.Stop()
 	}
-	return s.flushLocked()
+	s.mu.Unlock()
+	return s.flush()
 }
 
 // Flush 立即写入尚未写入的改动。
 func (s *State) Flush() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.flushLocked()
+	return s.flush()
 }
 
 func (s *State) markDirty() {
+	if s.closed {
+		return
+	}
 	s.dirty = true
+	if s.flushScheduled {
+		return
+	}
+	s.flushScheduled = true
 	if s.timer == nil {
 		s.timer = time.AfterFunc(time.Second, func() {
 			s.mu.Lock()
-			defer s.mu.Unlock()
-			_ = s.flushLocked()
+			s.flushScheduled = false
+			closed := s.closed
+			s.mu.Unlock()
+			if !closed {
+				_ = s.flush()
+			}
 		})
 	} else {
 		s.timer.Reset(time.Second)
 	}
 }
 
-func (s *State) flushLocked() error {
+func (s *State) flush() error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
+	s.mu.Lock()
 	if !s.dirty {
+		s.mu.Unlock()
 		return nil
 	}
-	encoded, err := json.Marshal(s.doc)
+	snap := s.snapshotLocked()
+	s.dirty = false
+	s.mu.Unlock()
+
+	encoded, err := json.Marshal(snap)
 	if err != nil {
+		s.restoreDirty()
 		return err
 	}
 	temporary := s.path + ".tmp"
 	if err := os.WriteFile(temporary, encoded, 0o600); err != nil {
+		s.restoreDirty()
 		return err
 	}
 	if err := os.Rename(temporary, s.path); err != nil {
+		_ = os.Remove(temporary)
+		s.restoreDirty()
 		return err
 	}
-	s.dirty = false
 	return nil
+}
+
+func (s *State) restoreDirty() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dirty = true
+	if !s.closed {
+		s.markDirty()
+	}
+}
+
+func (s *State) snapshotLocked() document {
+	channels := make(map[string]int, len(s.doc.Channels))
+	for k, v := range s.doc.Channels {
+		channels[k] = v
+	}
+	chans := make(map[string]int64, len(s.doc.Chans))
+	for k, v := range s.doc.Chans {
+		chans[k] = v
+	}
+	users := make(map[string]int64, len(s.doc.Users))
+	for k, v := range s.doc.Users {
+		users[k] = v
+	}
+	return document{
+		UserID:   s.doc.UserID,
+		Pts:      s.doc.Pts,
+		Qts:      s.doc.Qts,
+		Date:     s.doc.Date,
+		Seq:      s.doc.Seq,
+		HasState: s.doc.HasState,
+		Channels: channels,
+		Chans:    chans,
+		Users:    users,
+	}
+}
+
+func evictExcess(m map[string]int64, limit int) {
+	if len(m) < limit {
+		return
+	}
+	drop := limit / 10
+	if drop < 1 {
+		drop = 1
+	}
+	for k := range m {
+		delete(m, k)
+		drop--
+		if drop == 0 {
+			break
+		}
+	}
 }
 
 func key(id int64) string { return strconv.FormatInt(id, 10) }
@@ -206,8 +289,12 @@ func (s *State) ForEachChannels(ctx context.Context, userID int64, visit func(ct
 func (s *State) SetChannelAccessHash(ctx context.Context, userID, channelID, accessHash int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.doc.Chans[key(channelID)] != accessHash {
-		s.doc.Chans[key(channelID)] = accessHash
+	k := key(channelID)
+	if old, ok := s.doc.Chans[k]; !ok || old != accessHash {
+		if !ok {
+			evictExcess(s.doc.Chans, maxChanHashes)
+		}
+		s.doc.Chans[k] = accessHash
 		s.markDirty()
 	}
 	return nil
@@ -223,8 +310,12 @@ func (s *State) GetChannelAccessHash(ctx context.Context, userID, channelID int6
 func (s *State) SetUserAccessHash(ctx context.Context, userID, targetUserID, accessHash int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.doc.Users[key(targetUserID)] != accessHash {
-		s.doc.Users[key(targetUserID)] = accessHash
+	k := key(targetUserID)
+	if old, ok := s.doc.Users[k]; !ok || old != accessHash {
+		if !ok {
+			evictExcess(s.doc.Users, maxUserHashes)
+		}
+		s.doc.Users[k] = accessHash
 		s.markDirty()
 	}
 	return nil

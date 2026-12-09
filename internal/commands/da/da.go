@@ -57,9 +57,21 @@ type daSlot struct {
 	mu     sync.Mutex
 }
 
+func cloneDaTask(t *daTask) daTask {
+	copied := *t
+	if t.Errors != nil {
+		copied.Errors = append([]string(nil), t.Errors...)
+	}
+	if t.SleepUntil != nil {
+		v := *t.SleepUntil
+		copied.SleepUntil = &v
+	}
+	return copied
+}
+
 func (s *daService) save(task *daTask) error {
 	task.LastUpdate = time.Now().UnixMilli()
-	copied := *task
+	copied := cloneDaTask(task)
 	return s.store.Update(func(db *daDB) error {
 		for index := range db.Tasks {
 			if db.Tasks[index].ChatID == copied.ChatID {
@@ -135,7 +147,7 @@ func (s *daService) current(id string, slot *daSlot) *daTask {
 		running := slot.task
 		var copied daTask
 		if running != nil {
-			copied = *running
+			copied = cloneDaTask(running)
 		}
 		slot.mu.Unlock()
 		if running != nil {
@@ -206,10 +218,23 @@ func (s *daService) start(ctx context.Context, inv *command.Invocation) bool {
 	return true
 }
 
+func (s *daService) stopAll() {
+	s.mu.Lock()
+	slots := make([]*daSlot, 0, len(s.active))
+	for _, slot := range s.active {
+		slots = append(slots, slot)
+	}
+	s.mu.Unlock()
+	for _, slot := range slots {
+		slot.cancel()
+	}
+}
+
 // Register 注册 .da。
 func Register(a *app.App) {
 	service := &daService{a: a, store: kit.NewStore(a, "da.json", func() daDB { return daDB{Tasks: []daTask{}} }), active: map[string]*daSlot{}}
 	service.pauseInterrupted()
+	a.OnClose(service.stopAll)
 	a.Registry.Register(&command.Command{Name: "da", Description: "批量删除群组消息", Usage: "true|stop|status", Help: daHelp, Timeout: 2 * time.Minute,
 		Handle: func(ctx context.Context, inv *command.Invocation) error {
 			if !strings.HasPrefix(inv.Message.ChatID, "-") {
@@ -239,6 +264,7 @@ type daRun struct {
 	client *bot.Client
 	api    *tg.Client
 	peer   tg.InputPeerClass
+	slot   *daSlot
 	task   *daTask
 	save   func(*daTask) error
 	logger *slog.Logger
@@ -263,22 +289,25 @@ func (s *daService) loadTask(id string) (*daTask, error) {
 }
 
 // finish 在任务结束时收尾：存盘、报告最终状态；顺利跑完且没有失败的任务从存档里删掉。
-func (s *daService) finish(ctx context.Context, client *bot.Client, task *daTask, id string, completed bool) {
+func (s *daService) finish(ctx context.Context, client *bot.Client, slot *daSlot, task *daTask, id string, completed bool) {
+	slot.mu.Lock()
 	task.IsRunning = false
 	task.IsPaused = ctx.Err() != nil
 	task.SleepUntil = nil
-	_ = s.save(task)
+	snap := cloneDaTask(task)
+	slot.mu.Unlock()
+	_ = s.save(&snap)
 	status := "执行失败"
 	switch {
 	case ctx.Err() != nil:
 		status = "已停止"
-	case completed && len(task.Errors) > 0:
+	case completed && len(snap.Errors) > 0:
 		status = "完成，存在删除失败"
 	case completed:
 		status = "任务完成"
 	}
-	s.progress(context.WithoutCancel(ctx), client, task, status)
-	if completed && len(task.Errors) == 0 {
+	s.progress(context.WithoutCancel(ctx), client, &snap, status)
+	if completed && len(snap.Errors) == 0 {
 		_ = s.store.Update(func(db *daDB) error {
 			var kept []daTask
 			for _, item := range db.Tasks {
@@ -304,22 +333,33 @@ func (s *daService) run(ctx context.Context, client *bot.Client, slot *daSlot, i
 	}
 	slot.mu.Lock()
 	slot.task = task
+	snap := cloneDaTask(task)
 	slot.mu.Unlock()
-	_ = s.save(task)
+	_ = s.save(&snap)
 
 	completed := false
-	defer func() { s.finish(ctx, client, task, id, completed) }()
+	defer func() { s.finish(ctx, client, slot, task, id, completed) }()
 
 	peer, err := client.InputPeer(message.Peer)
 	if err != nil {
+		slot.mu.Lock()
 		task.Errors = append(task.Errors, "无法定位该群组")
+		slot.mu.Unlock()
 		return
 	}
+	slot.mu.Lock()
 	task.ChatName = client.Peers().Title(message.Peer)
-	run := &daRun{ctx: ctx, client: client, api: client.API(), peer: peer, task: task, save: s.save, logger: logger}
+	snap = cloneDaTask(task)
+	slot.mu.Unlock()
+	run := &daRun{ctx: ctx, client: client, api: client.API(), peer: peer, slot: slot, task: task, save: s.save, logger: logger}
 	admin := run.isAdmin()
 	_ = client.Delete(ctx, peer, []int{message.ID})
-	s.progress(ctx, client, task, "任务已启动")
+	s.progress(ctx, client, &snap, "任务已启动")
+	if snap.SavedMessageID > 0 {
+		slot.mu.Lock()
+		task.SavedMessageID = snap.SavedMessageID
+		slot.mu.Unlock()
+	}
 	if admin {
 		completed = run.sweepAll()
 	} else {
@@ -386,34 +426,49 @@ func (r *daRun) deleteIDs(ids []int) {
 		}
 		err := r.client.Delete(r.ctx, r.peer, ids)
 		if err == nil {
+			r.slot.mu.Lock()
 			r.task.DeletedMessages += len(ids)
-			_ = r.save(r.task)
+			snap := cloneDaTask(r.task)
+			r.slot.mu.Unlock()
+			_ = r.save(&snap)
 			return
 		}
 		if wait, ok := tgerr.AsFloodWait(err); ok {
 			until := time.Now().Add(wait).UnixMilli()
+			r.slot.mu.Lock()
 			r.task.SleepUntil = &until
-			_ = r.save(r.task)
+			snap := cloneDaTask(r.task)
+			r.slot.mu.Unlock()
+			_ = r.save(&snap)
 			if kit.Sleep(r.ctx, wait) != nil {
 				return
 			}
+			r.slot.mu.Lock()
 			r.task.SleepUntil = nil
+			r.slot.mu.Unlock()
 			continue
 		}
 		r.logger.Error("da.delete", slog.Int("count", len(ids)), slog.String("error", err.Error()))
+		r.slot.mu.Lock()
 		r.task.Errors = appendBounded(r.task.Errors, "部分消息删除失败", 20)
+		r.slot.mu.Unlock()
 		if len(ids) > 1 {
 			for _, single := range ids {
 				if r.ctx.Err() != nil {
 					return
 				}
 				if err := r.client.Delete(r.ctx, r.peer, []int{single}); err == nil {
+					r.slot.mu.Lock()
 					r.task.DeletedMessages++
+					r.slot.mu.Unlock()
 				}
 				_ = kit.Sleep(r.ctx, 50*time.Millisecond)
 			}
 		}
-		_ = r.save(r.task)
+		r.slot.mu.Lock()
+		snap := cloneDaTask(r.task)
+		r.slot.mu.Unlock()
+		_ = r.save(&snap)
 		return
 	}
 }
