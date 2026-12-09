@@ -1,6 +1,12 @@
 # 变更记录
 
-版本规则：本次主程序升级到 1.1.11。
+版本规则：本次主程序升级到 1.1.12。
+
+## 1.1.12
+
+- 核心运行时与存储联合优化：`tgstate` 拆分为高频游标（3s）与低频 access hash（30s）独立原子落盘并改为 `int64` key + `sync.RWMutex`，同步纳入备份 `stale` 清理；`PeerCache` 回填持久层 hash 并新增 10 分钟用户名短缓存；`EntityRecorder` 常见应答改类型断言避免反射。
+- 传输与生命周期稳定性：跨 DC 下载连接池补齐关闭防泄漏、并发拨号去重、`Retrier` 重试保护、坏连接自动驱逐与热连接直连；`Retrier` 豁免 `updates.getDifference`、超时快速失败并采用带抖动指数退避；修复 `App.shutdown` 竞态、去除重复 `stopCommands()`、为 `jobs.Wait()` 增加超时；`seenMessages` 改零分配结构体 key 并先过滤启动前消息；优化 `SendText`/`EditText`、`ipprivacy`、`httpx` 与 `.env` 落盘 `fsync`。
+- 插件宿主与全量插件优化：编译内嵌插件改为单次共享事件构建与 `EventObj` 零 JSON 分发，统一启用入口 `EventFilter`（覆盖 `monitor`/`pmcaptcha`/`trace`）并取消每秒重建与空响应 JSON 体积校验，收紧 `send` 能力校验；修复常驻外部插件 worker stderr 累计限流打挂进程与环境变量透传问题；`qdsg` 改为事件驱动调度、常驻 `--daemon` OCR 复用 ONNX 模型与早停、阶梯轮询退避；`bh` 增加单任务超时与阶段正则复用；`webdav` 消息 JSON 改纯内存直传、增加目录短缓存、合并 `Stat` 与分页扫描；`music_bot`/`rename` 接入零 JSON 事件解码与轮询退避。
 
 ## 1.1.11
 
