@@ -126,6 +126,8 @@ func (p *Plugin) execute(ctx context.Context, t Task) checkResult {
 		return fail(e)
 	}
 	for stage := 1; stage < len(commands); stage++ {
+		stageCmd := strings.TrimSpace(commands[stage])
+		stageRE, _ := compile("(?i)" + stageCmd)
 		deadline := time.Now().Add(p.ResultWait)
 		clicked := false
 		for !time.Now().After(deadline) {
@@ -138,12 +140,9 @@ func (p *Plugin) execute(ctx context.Context, t Task) checkResult {
 					if b.Kind != "callback" {
 						continue
 					}
-					match := strings.Contains(b.Text, strings.TrimSpace(commands[stage])) || strings.Contains(strings.TrimSpace(commands[stage]), b.Text)
-					if !match {
-						re, e := compile("(?i)" + strings.TrimSpace(commands[stage]))
-						if e == nil {
-							match, _ = re.MatchString(b.Text)
-						}
+					match := strings.Contains(b.Text, stageCmd) || strings.Contains(stageCmd, b.Text)
+					if !match && stageRE != nil {
+						match, _ = stageRE.MatchString(b.Text)
 					}
 					if !match {
 						continue

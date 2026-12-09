@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"strconv"
 	"sync"
 	"time"
 
@@ -33,7 +32,16 @@ func (h liveHandler) Handle(ctx context.Context, updates tg.UpdatesClass) error 
 
 // seenWindow 是去重记录的一代保留多久，两代合起来记住最近 15 到 30 分钟的消息。
 // 更新引擎补抓回来的消息晚到几分钟很常见，晚到半小时的已经不当新命令执行了。
-const seenWindow = 15 * time.Minute
+const (
+	seenWindow     = 15 * time.Minute
+	maxSeenEntries = 100000
+)
+
+type msgKey struct {
+	kind   uint8
+	peerID int64
+	msgID  int
+}
 
 // seenMessages 记住最近处理过的消息，同一条只处理一次。
 //
@@ -41,16 +49,16 @@ const seenWindow = 15 * time.Minute
 // 轮换是 O(1) 的。
 type seenMessages struct {
 	mu                sync.Mutex
-	current, previous map[string]struct{}
+	current, previous map[msgKey]struct{}
 	rotated           time.Time
 }
 
 // first 记下这条消息，是第一次见到时返回 true。
-func (s *seenMessages) first(key string, now time.Time) bool {
+func (s *seenMessages) first(key msgKey, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.current == nil || now.Sub(s.rotated) >= seenWindow {
-		s.previous, s.current, s.rotated = s.current, map[string]struct{}{}, now
+	if s.current == nil || now.Sub(s.rotated) >= seenWindow || len(s.current) >= maxSeenEntries {
+		s.previous, s.current, s.rotated = s.current, map[msgKey]struct{}{}, now
 	}
 	if _, ok := s.current[key]; ok {
 		return false
@@ -62,7 +70,18 @@ func (s *seenMessages) first(key string, now time.Time) bool {
 	return true
 }
 
-func messageKey(chat string, id int) string { return chat + "/" + strconv.Itoa(id) }
+func messageKey(peer tg.PeerClass, id int) msgKey {
+	switch p := peer.(type) {
+	case *tg.PeerUser:
+		return msgKey{kind: 1, peerID: p.UserID, msgID: id}
+	case *tg.PeerChat:
+		return msgKey{kind: 2, peerID: p.ChatID, msgID: id}
+	case *tg.PeerChannel:
+		return msgKey{kind: 3, peerID: p.ChannelID, msgID: id}
+	default:
+		return msgKey{kind: 0, msgID: id}
+	}
+}
 
 // sentBeforeStart 判断消息是不是在本进程启动之前发的。
 //

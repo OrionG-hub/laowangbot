@@ -17,8 +17,13 @@ import (
 	"time"
 )
 
+var (
+	safeJobRE   = regexp.MustCompile("[^A-Za-z0-9_-]")
+	cfBoxFileRE = regexp.MustCompile("^(pending|solved)-[A-Za-z0-9_-]+\\.json$")
+)
+
 func safeJob(s string) string {
-	clean := regexp.MustCompile("[^A-Za-z0-9_-]").ReplaceAllString(s, "")
+	clean := safeJobRE.ReplaceAllString(s, "")
 	if len(clean) > 32 {
 		clean = clean[:32]
 	}
@@ -86,7 +91,7 @@ func (p *Plugin) solveCF(ctx context.Context, t Task, raw, button string, proof 
 	}
 	entries, _ := os.ReadDir(box)
 	for _, entry := range entries {
-		if regexp.MustCompile("^(pending|solved)-[A-Za-z0-9_-]+\\.json$").MatchString(entry.Name()) {
+		if cfBoxFileRE.MatchString(entry.Name()) {
 			if s, e := entry.Info(); e == nil && time.Since(s.ModTime()) > 15*time.Minute {
 				_ = os.Remove(filepath.Join(box, entry.Name()))
 			}

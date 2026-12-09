@@ -8,7 +8,6 @@ package rename
 
 import (
 	"context"
-	"encoding/json"
 	"html"
 	"strings"
 
@@ -34,10 +33,7 @@ func (p *Plugin) Handle(ctx context.Context, req api.Request) api.Response {
 	if req.Type != "command" {
 		return api.Response{Version: 1}
 	}
-	var ev api.Event
-	if len(req.Event) > 0 {
-		_ = json.Unmarshal(req.Event, &ev)
-	}
+	ev, _ := req.DecodeEvent()
 	args := req.Args
 	if len(args) == 0 {
 		p.showCurrent(ctx, ev)

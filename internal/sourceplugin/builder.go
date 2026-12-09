@@ -370,9 +370,6 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	_, err = io.Copy(out, in)
-	if err == nil {
-		err = out.Sync()
-	}
 	closeErr := out.Close()
 	if err != nil {
 		return err

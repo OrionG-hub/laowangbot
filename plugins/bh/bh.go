@@ -4,7 +4,6 @@ package bh
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	api "github.com/OrionG-hub/laowangbot/pkg/pluginapi"
@@ -124,6 +123,13 @@ func (p *Plugin) commit(d DB) error {
 	p.rebuild(time.Now())
 	return nil
 }
+func (p *Plugin) commitResult(d DB) error {
+	if e := api.SaveJSON(filepath.Join(p.dir, "baohao_config.json"), d); e != nil {
+		return e
+	}
+	p.db = d
+	return nil
+}
 func (p *Plugin) rebuild(now time.Time) {
 	old := p.next
 	p.next = map[string]time.Time{}
@@ -158,11 +164,9 @@ func (p *Plugin) Handle(ctx context.Context, r api.Request) api.Response {
 	if e != nil {
 		return api.Response{Version: 1, Error: e.Error()}
 	}
-	var ev api.Event
-	if len(r.Event) > 0 {
-		if e = json.Unmarshal(r.Event, &ev); e != nil {
-			return api.Response{Version: 1, Error: "命令事件无效"}
-		}
+	ev, e := r.DecodeEvent()
+	if e != nil {
+		return api.Response{Version: 1, Error: "命令事件无效"}
 	}
 	text, e := p.command(ctx, a, ev)
 	if e != nil {
@@ -250,7 +254,9 @@ func (p *Plugin) worker() {
 		p.mu.Unlock()
 
 		if picked != nil {
-			result := p.execute(picked.ctx, picked.task)
+			taskCtx, taskCancel := context.WithTimeout(picked.ctx, 3*time.Minute)
+			result := p.execute(taskCtx, picked.task)
+			taskCancel()
 			p.finish(picked, result)
 			continue
 		}
@@ -311,7 +317,7 @@ func (p *Plugin) finish(j *job, r checkResult) {
 				d.Tasks[i] = t
 			}
 		}
-		if e := p.commit(d); e != nil {
+		if e := p.commitResult(d); e != nil {
 			t.LastResult += "；结果保存失败: " + e.Error()
 			r.Err = e
 			storageFailed = true

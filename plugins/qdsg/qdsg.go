@@ -91,10 +91,14 @@ type Plugin struct {
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
 	queue      chan job
+	wake       chan struct{}
 	pending    map[string]job
 	jobs       map[string]job
 	running    map[string]bool
 	next       map[string]time.Time
+	ocrMu      sync.Mutex
+	ocrScript  bool
+	ocrWorker  *ocrDaemon
 	HTTP       *http.Client
 	Poll       time.Duration
 	ResultWait time.Duration
@@ -104,7 +108,7 @@ var parser = cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | c
 
 func New(ctx context.Context, h api.Host, dir string) (*Plugin, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	p := &Plugin{host: h, dir: dir, ctx: ctx, cancel: cancel, queue: make(chan job, 64), pending: map[string]job{}, jobs: map[string]job{}, running: map[string]bool{}, next: map[string]time.Time{}, HTTP: &http.Client{Timeout: 60 * time.Second}, Poll: 300 * time.Millisecond, ResultWait: 12 * time.Second}
+	p := &Plugin{host: h, dir: dir, ctx: ctx, cancel: cancel, queue: make(chan job, 64), wake: make(chan struct{}, 1), pending: map[string]job{}, jobs: map[string]job{}, running: map[string]bool{}, next: map[string]time.Time{}, HTTP: &http.Client{Timeout: 60 * time.Second}, Poll: 300 * time.Millisecond, ResultWait: 12 * time.Second}
 	p.db = DB{Seq: "0", Notify: Notify{true, "me"}, AI: AIConfig{OpenAIBase: "https://api.openai.com", OpenAIModel: "gpt-4o", GeminiBase: "https://generativelanguage.googleapis.com", GeminiModel: "gemini-2.0-flash", Default: "openai", Prompt: "请识别内容，只返回正确答案或一个匹配的按钮文本。"}}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		cancel()
@@ -119,11 +123,22 @@ func New(ctx context.Context, h api.Host, dir string) (*Plugin, error) {
 			p.next[t.ID] = s.Next(time.Now())
 		}
 	}
-	p.wg.Add(1)
+	p.wg.Add(2)
+	go p.scheduler()
 	go p.worker()
 	return p, nil
 }
-func (p *Plugin) Close()      { p.cancel(); p.wg.Wait() }
+func (p *Plugin) Close() {
+	p.cancel()
+	p.closeOCR()
+	p.wg.Wait()
+}
+func (p *Plugin) signalScheduler() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
 func (p *Plugin) save() error { return api.SaveJSON(filepath.Join(p.dir, "signin_config.json"), p.db) }
 func (p *Plugin) snapshot() DB {
 	p.mu.Lock()
@@ -163,25 +178,30 @@ func (p *Plugin) enqueueProgress(id string, random bool, progress *runProgress) 
 			p.pending[id] = j
 			p.jobs[id] = j
 			p.running[id] = true
+			p.signalScheduler()
 			return nil
 		}
 	}
 	return errors.New("任务不存在")
 }
 func (p *Plugin) Tick(now time.Time) {
-	d := p.snapshot()
-	for _, t := range d.Tasks {
-		p.mu.Lock()
+	p.mu.Lock()
+	var dueIDs []string
+	for _, t := range p.db.Tasks {
+		if t.Disabled {
+			continue
+		}
 		n := p.next[t.ID]
-		p.mu.Unlock()
-		if !t.Disabled && !n.IsZero() && !now.Before(n) {
-			_ = p.enqueue(t.ID, true)
+		if !n.IsZero() && !now.Before(n) {
+			dueIDs = append(dueIDs, t.ID)
 			if s, e := parser.Parse(t.Cron); e == nil {
-				p.mu.Lock()
 				p.next[t.ID] = s.Next(now)
-				p.mu.Unlock()
 			}
 		}
+	}
+	p.mu.Unlock()
+	for _, id := range dueIDs {
+		_ = p.enqueue(id, true)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -195,16 +215,62 @@ func (p *Plugin) Tick(now time.Time) {
 		}
 	}
 }
+func (p *Plugin) nextWakeup() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var earliest time.Time
+	for _, t := range p.db.Tasks {
+		if t.Disabled {
+			continue
+		}
+		if n := p.next[t.ID]; !n.IsZero() && (earliest.IsZero() || n.Before(earliest)) {
+			earliest = n
+		}
+	}
+	for _, j := range p.pending {
+		if earliest.IsZero() || j.Due.Before(earliest) {
+			earliest = j.Due
+		}
+	}
+	return earliest
+}
+func (p *Plugin) scheduler() {
+	defer p.wg.Done()
+	for {
+		p.Tick(time.Now())
+		next := p.nextWakeup()
+		if next.IsZero() {
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-p.wake:
+			}
+			continue
+		}
+		wait := time.Until(next)
+		if wait <= 0 {
+			continue
+		}
+		if wait > time.Minute {
+			wait = time.Minute
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-p.ctx.Done():
+			timer.Stop()
+			return
+		case <-p.wake:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
 func (p *Plugin) worker() {
 	defer p.wg.Done()
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
 	for {
 		select {
 		case <-p.ctx.Done():
 			return
-		case n := <-tick.C:
-			p.Tick(n)
 		case j := <-p.queue:
 			p.run(j)
 		}

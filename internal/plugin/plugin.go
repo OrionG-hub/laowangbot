@@ -419,11 +419,15 @@ func (m Manager) start(ctx context.Context, name string) (*Worker, error) {
 	if e != nil {
 		return nil, e
 	}
+	return m.startLoaded(ctx, v)
+}
+
+func (m Manager) startLoaded(ctx context.Context, v Manifest) (*Worker, error) {
 	if v.ProtocolVersion == 2 {
 		return nil, errors.New("Go source plugins must be compiled into the host")
 	}
-	dir, _ := m.directory(name)
-	dir, e = filepath.Abs(dir)
+	dir, _ := m.directory(v.Name)
+	dir, e := filepath.Abs(dir)
 	if e != nil {
 		return nil, e
 	}
@@ -431,7 +435,7 @@ func (m Manager) start(ctx context.Context, name string) (*Worker, error) {
 	if stateRoot == "" {
 		stateRoot = m.Root
 	}
-	state, e := filepath.Abs(filepath.Join(stateRoot, "state", name))
+	state, e := filepath.Abs(filepath.Join(stateRoot, "state", v.Name))
 	if e != nil {
 		return nil, e
 	}
@@ -447,12 +451,7 @@ func (m Manager) start(ctx context.Context, name string) (*Worker, error) {
 	cmd := exec.CommandContext(ctx, filepath.Join(dir, v.Executable), v.Args...)
 	configureProcess(cmd)
 	cmd.Dir = dir
-	env := []string{}
-	for _, v := range os.Environ() {
-		if !strings.HasPrefix(v, "LAOWANGBOT_HOST_") {
-			env = append(env, v)
-		}
-	}
+	env := filteredPluginEnv()
 	cmd.Env = append(env, "LAOWANGBOT_STATE_DIR="+state, "LAOWANGBOT_PROTOCOL_VERSION=1")
 	if m.HostURL != "" && m.HostToken != "" {
 		cmd.Env = append(cmd.Env, "LAOWANGBOT_HOST_URL="+m.HostURL, "LAOWANGBOT_HOST_TOKEN="+m.HostToken)
@@ -465,7 +464,7 @@ func (m Manager) start(ctx context.Context, name string) (*Worker, error) {
 	}
 	stdout, stdoutWriter := io.Pipe()
 	cmd.Stdout = stdoutWriter
-	cmd.Stderr = &limitedDiscard{limit: MaxOutput}
+	cmd.Stderr = io.Discard
 	if e = cmd.Start(); e != nil {
 		cancel()
 		return nil, e
@@ -477,15 +476,37 @@ func (m Manager) start(ctx context.Context, name string) (*Worker, error) {
 	return w, nil
 }
 
-type limitedDiscard struct{ limit int }
-
-func (w *limitedDiscard) Write(p []byte) (int, error) {
-	if len(p) > w.limit {
-		return 0, errors.New("plugin stderr limit exceeded")
-	}
-	w.limit -= len(p)
-	return len(p), nil
+var allowedPluginEnvKeys = map[string]struct{}{
+	"PATH":          {},
+	"HOME":          {},
+	"TMPDIR":        {},
+	"LANG":          {},
+	"LC_ALL":        {},
+	"TZ":            {},
+	"SSL_CERT_FILE": {},
+	"SSL_CERT_DIR":  {},
+	"HTTP_PROXY":    {},
+	"HTTPS_PROXY":   {},
+	"NO_PROXY":      {},
+	"http_proxy":    {},
+	"https_proxy":   {},
+	"no_proxy":      {},
 }
+
+func filteredPluginEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if _, allowed := allowedPluginEnvKeys[k]; allowed {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
 func (m Manager) StartWorker(ctx context.Context, name string) (*Worker, error) {
 	v, e := m.Load(name)
 	if e != nil {
@@ -494,7 +515,7 @@ func (m Manager) StartWorker(ctx context.Context, name string) (*Worker, error) 
 	if !v.Persistent || len(v.Events) == 0 && v.IntervalSeconds == 0 {
 		return nil, errors.New("persistent worker not requested by manifest")
 	}
-	return m.start(ctx, name)
+	return m.startLoaded(ctx, v)
 }
 func (w *Worker) Close() error {
 	w.closeOnce.Do(func() {

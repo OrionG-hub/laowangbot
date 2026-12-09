@@ -74,21 +74,32 @@ type HashLookup interface {
 	GetUserAccessHash(ctx context.Context, userID, targetUserID int64) (int64, bool, error)
 }
 
+type usernameEntry struct {
+	peer    tg.PeerClass
+	expires time.Time
+}
+
 // PeerCache 记下随更新和 RPC 回复一起到来的 access hash 和名字，之后
 // 就能直接寻址某个 peer，省掉一次解析往返。min 实体从不提供 hash：
 // 它们带的 hash 不能用来寻址。
 type PeerCache struct {
-	mu       sync.RWMutex
-	users    map[int64]*UserInfo
-	channels map[int64]*ChannelInfo
-	chats    map[int64]*ChatInfo
-	selfID   int64
-	durable  HashLookup
+	mu        sync.RWMutex
+	users     map[int64]*UserInfo
+	channels  map[int64]*ChannelInfo
+	chats     map[int64]*ChatInfo
+	usernames map[string]usernameEntry
+	selfID    int64
+	durable   HashLookup
 }
 
 // NewPeerCache 创建一个空缓存。
 func NewPeerCache() *PeerCache {
-	return &PeerCache{users: map[int64]*UserInfo{}, channels: map[int64]*ChannelInfo{}, chats: map[int64]*ChatInfo{}}
+	return &PeerCache{
+		users:     map[int64]*UserInfo{},
+		channels:  map[int64]*ChannelInfo{},
+		chats:     map[int64]*ChatInfo{},
+		usernames: map[string]usernameEntry{},
+	}
 }
 
 // SetSelf 记下已认证账号的 id。
@@ -107,6 +118,9 @@ func (c *PeerCache) SetDurable(lookup HashLookup) {
 
 // Remember 记下一条更新携带的所有实体。
 func (c *PeerCache) Remember(entities tg.Entities) {
+	if len(entities.Users) == 0 && len(entities.Chats) == 0 && len(entities.Channels) == 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, user := range entities.Users {
@@ -122,6 +136,9 @@ func (c *PeerCache) Remember(entities tg.Entities) {
 
 // RememberUsers 记下 RPC 回复里的用户。
 func (c *PeerCache) RememberUsers(users []tg.UserClass) {
+	if len(users) == 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, entry := range users {
@@ -133,6 +150,9 @@ func (c *PeerCache) RememberUsers(users []tg.UserClass) {
 
 // RememberChats 记下 RPC 回复里的普通群和频道。
 func (c *PeerCache) RememberChats(chats []tg.ChatClass) {
+	if len(chats) == 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, entry := range chats {
@@ -144,6 +164,7 @@ func (c *PeerCache) RememberChats(chats []tg.ChatClass) {
 		case *tg.ChannelForbidden:
 			info := c.channels[value.ID]
 			if info == nil {
+				evictPeerMap(c.channels, maxPeerChannels)
 				info = &ChannelInfo{ID: value.ID}
 				c.channels[value.ID] = info
 			}
@@ -157,10 +178,55 @@ func (c *PeerCache) RememberChats(chats []tg.ChatClass) {
 }
 
 const (
-	maxPeerUsers    = 50000
-	maxPeerChannels = 20000
-	maxPeerChats    = 10000
+	maxPeerUsers       = 50000
+	maxPeerChannels    = 20000
+	maxPeerChats       = 10000
+	maxCachedUsernames = 10000
+	usernameCacheTTL   = 10 * time.Minute
 )
+
+func (c *PeerCache) rememberUsernameLocked(username string, peer tg.PeerClass) {
+	key := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	if key == "" || peer == nil {
+		return
+	}
+	if len(c.usernames) >= maxCachedUsernames {
+		drop := maxCachedUsernames / 10
+		for k := range c.usernames {
+			delete(c.usernames, k)
+			drop--
+			if drop == 0 {
+				break
+			}
+		}
+	}
+	c.usernames[key] = usernameEntry{peer: peer, expires: time.Now().Add(usernameCacheTTL)}
+}
+
+// RememberUsername 缓存用户名到 peer 的短时映射。
+func (c *PeerCache) RememberUsername(username string, peer tg.PeerClass) {
+	if username == "" || peer == nil {
+		return
+	}
+	c.mu.Lock()
+	c.rememberUsernameLocked(username, peer)
+	c.mu.Unlock()
+}
+
+// LookupUsername 返回未过期的用户名对应的可寻址 InputPeer。
+func (c *PeerCache) LookupUsername(username string) (tg.InputPeerClass, bool) {
+	key := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	if key == "" {
+		return nil, false
+	}
+	c.mu.RLock()
+	entry, ok := c.usernames[key]
+	c.mu.RUnlock()
+	if !ok || time.Now().After(entry.expires) {
+		return nil, false
+	}
+	return c.InputPeer(entry.peer)
+}
 
 func evictPeerMap[V any](m map[int64]*V, limit int) {
 	if len(m) < limit {
@@ -215,6 +281,9 @@ func (c *PeerCache) rememberUser(user *tg.User) {
 	if user.AccessHash != 0 && !user.Min {
 		info.Hash, info.HasHash = user.AccessHash, true
 	}
+	if user.Username != "" && info.HasHash {
+		c.rememberUsernameLocked(user.Username, &tg.PeerUser{UserID: user.ID})
+	}
 }
 
 func (c *PeerCache) rememberChannel(channel *tg.Channel) {
@@ -239,6 +308,9 @@ func (c *PeerCache) rememberChannel(channel *tg.Channel) {
 	}
 	if channel.AccessHash != 0 && !channel.Min {
 		info.Hash, info.HasHash = channel.AccessHash, true
+	}
+	if channel.Username != "" && info.HasHash {
+		c.rememberUsernameLocked(channel.Username, &tg.PeerChannel{ChannelID: channel.ID})
 	}
 }
 
@@ -334,6 +406,7 @@ func (c *PeerCache) InputPeer(peer tg.PeerClass) (tg.InputPeerClass, bool) {
 		}
 		c.mu.RUnlock()
 		if hash, ok := lookupHash(durable, selfID, value.UserID, false); ok {
+			c.cacheUserHash(value.UserID, hash)
 			return &tg.InputPeerUser{UserID: value.UserID, AccessHash: hash}, true
 		}
 		return nil, false
@@ -349,6 +422,7 @@ func (c *PeerCache) InputPeer(peer tg.PeerClass) (tg.InputPeerClass, bool) {
 		}
 		c.mu.RUnlock()
 		if hash, ok := lookupHash(durable, selfID, value.ChannelID, true); ok {
+			c.cacheChannelHash(value.ChannelID, hash)
 			return &tg.InputPeerChannel{ChannelID: value.ChannelID, AccessHash: hash}, true
 		}
 		return nil, false
@@ -357,19 +431,45 @@ func (c *PeerCache) InputPeer(peer tg.PeerClass) (tg.InputPeerClass, bool) {
 	return nil, false
 }
 
+func (c *PeerCache) cacheUserHash(id, hash int64) {
+	c.mu.Lock()
+	info := c.users[id]
+	if info == nil {
+		evictPeerMap(c.users, maxPeerUsers)
+		info = &UserInfo{ID: id}
+		c.users[id] = info
+	}
+	if !info.HasHash {
+		info.Hash, info.HasHash = hash, true
+	}
+	c.mu.Unlock()
+}
+
+func (c *PeerCache) cacheChannelHash(id, hash int64) {
+	c.mu.Lock()
+	info := c.channels[id]
+	if info == nil {
+		evictPeerMap(c.channels, maxPeerChannels)
+		info = &ChannelInfo{ID: id}
+		c.channels[id] = info
+	}
+	if !info.HasHash {
+		info.Hash, info.HasHash = hash, true
+	}
+	c.mu.Unlock()
+}
+
 func lookupHash(durable HashLookup, selfID, targetID int64, channel bool) (int64, bool) {
 	if durable == nil || selfID == 0 {
 		return 0, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
 	var hash int64
 	var found bool
 	var err error
 	if channel {
-		hash, found, err = durable.GetChannelAccessHash(ctx, selfID, targetID)
+		hash, found, err = durable.GetChannelAccessHash(context.Background(), selfID, targetID)
 	} else {
-		hash, found, err = durable.GetUserAccessHash(ctx, selfID, targetID)
+		hash, found, err = durable.GetUserAccessHash(context.Background(), selfID, targetID)
 	}
 	if err != nil {
 		return 0, false

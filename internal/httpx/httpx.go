@@ -133,6 +133,9 @@ func Do(ctx context.Context, request Request) (Response, error) {
 		return Response{}, err
 	}
 	defer resp.Body.Close()
+	if resp.ContentLength > limit {
+		return Response{Status: resp.StatusCode}, ErrTooLarge
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return Response{Status: resp.StatusCode}, err
@@ -230,6 +233,7 @@ func Download(ctx context.Context, request Request, dst io.Writer) (int64, error
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		return 0, &StatusError{Status: resp.StatusCode}
 	}
 	if resp.ContentLength > limit {

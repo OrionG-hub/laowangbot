@@ -65,12 +65,27 @@ type Event struct {
 	SelfID       string   `json:"self_id"`
 }
 type Request struct {
-	Version int             `json:"version"`
-	Type    string          `json:"type"`
-	Command string          `json:"command,omitempty"`
-	Args    []string        `json:"args,omitempty"`
-	Text    string          `json:"text,omitempty"`
-	Event   json.RawMessage `json:"event,omitempty"`
+	Version  int             `json:"version"`
+	Type     string          `json:"type"`
+	Command  string          `json:"command,omitempty"`
+	Args     []string        `json:"args,omitempty"`
+	Text     string          `json:"text,omitempty"`
+	Event    json.RawMessage `json:"event,omitempty"`
+	EventObj *Event          `json:"-"`
+}
+
+// DecodeEvent returns the decoded Event, using the in-process EventObj fast path
+// when available and falling back to JSON unmarshaling for wire requests.
+func (r Request) DecodeEvent() (Event, error) {
+	if r.EventObj != nil {
+		return *r.EventObj, nil
+	}
+	var e Event
+	if len(r.Event) == 0 {
+		return e, nil
+	}
+	err := json.Unmarshal(r.Event, &e)
+	return e, err
 }
 type Outgoing struct {
 	ChatID string `json:"chat_id"`

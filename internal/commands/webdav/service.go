@@ -41,6 +41,7 @@ type service struct {
 	activeDone chan struct{}
 	closing    bool
 	sessions   map[string]*pageSession
+	knownDirs  map[string]time.Time
 }
 type request struct {
 	args           []string
@@ -56,7 +57,36 @@ type request struct {
 }
 
 func newService(root string) *service {
-	return &service{root: root, config: store.New(filepath.Join(root, "data", "webdav-config.json"), func() Config { return Config{MaxFileMiB: 1024} }), records: store.New(filepath.Join(root, "data", "webdav-records.json"), func() Records { return Records{Chats: map[string]string{}, Uploads: []Record{}} }), http: &http.Client{Timeout: 2 * time.Minute}, now: time.Now, space: diskAvailable, sessions: map[string]*pageSession{}}
+	return &service{root: root, config: store.New(filepath.Join(root, "data", "webdav-config.json"), func() Config { return Config{MaxFileMiB: 1024} }), records: store.New(filepath.Join(root, "data", "webdav-records.json"), func() Records { return Records{Chats: map[string]string{}, Uploads: []Record{}} }), http: &http.Client{Timeout: 2 * time.Minute}, now: time.Now, space: diskAvailable, sessions: map[string]*pageSession{}, knownDirs: map[string]time.Time{}}
+}
+
+const knownDirTTL = 10 * time.Minute
+
+func (s *service) ensureDirectory(ctx context.Context, d *davClient, target, directory string) error {
+	key := target + "\x00" + directory
+	now := s.now()
+	s.mu.Lock()
+	exp, ok := s.knownDirs[key]
+	s.mu.Unlock()
+	if ok && now.Before(exp) {
+		return nil
+	}
+	if err := d.directory(ctx, directory); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.knownDirs == nil {
+		s.knownDirs = map[string]time.Time{}
+	}
+	s.knownDirs[key] = now.Add(knownDirTTL)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *service) invalidateDirectory(target, directory string) {
+	s.mu.Lock()
+	delete(s.knownDirs, target+"\x00"+directory)
+	s.mu.Unlock()
 }
 func arg(args []string, i int) string {
 	if i < len(args) {
@@ -327,13 +357,23 @@ func (s *service) list(ctx context.Context, r *request) error {
 	copySession := *session
 	copySession.ids = append([]int64(nil), session.ids...)
 	s.mu.Unlock()
-	records := map[int64]Record{}
+	start := (copySession.page - 1) * 10
+	pageIDs := copySession.ids[start:min(start+10, len(copySession.ids))]
+	want := make(map[int64]struct{}, len(pageIDs))
+	for _, id := range pageIDs {
+		want[id] = struct{}{}
+	}
+	records := make(map[int64]Record, len(pageIDs))
 	for _, row := range db.Uploads {
-		records[row.ID] = row
+		if _, ok := want[row.ID]; ok {
+			records[row.ID] = row
+			if len(records) == len(want) {
+				break
+			}
+		}
 	}
 	var rows []string
-	start := (copySession.page - 1) * 10
-	for _, id := range copySession.ids[start:min(start+10, len(copySession.ids))] {
+	for _, id := range pageIDs {
 		row, ok := records[id]
 		if ok {
 			rows = append(rows, fmt.Sprintf("<code>#%d</code> %s\n%s · %.2f MiB · %s", row.ID, command.Escape(truncate(row.Filename, 70)), row.Date, float64(row.Bytes)/(1<<20), command.Escape(truncate(row.ChatName, 30))))
@@ -433,93 +473,110 @@ func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, mess
 	if source.Size < 0 || (limit > 0 && source.Size > limit) {
 		return "", false, errors.New("文件超过配置上限")
 	}
-	tempRoot := filepath.Join(s.root, "temp")
-	if err := os.MkdirAll(tempRoot, 0700); err != nil {
-		return "", false, errors.New("无法创建部署目录下的临时目录")
-	}
-	if err := s.checkSpace(tempRoot, max(source.Size, 64<<20)); err != nil {
-		return "", false, err
-	}
-	temp, err := os.MkdirTemp(tempRoot, "webdav-")
-	if err != nil {
-		return "", false, errors.New("无法创建本地临时目录")
-	}
-	defer os.RemoveAll(temp)
-	local := filepath.Join(temp, "media")
-	file, err := os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-	if err != nil {
-		return "", false, errors.New("无法创建临时媒体文件")
-	}
-	defer file.Close()
 	basename := source.FileName
 	if basename == "" {
 		ext := map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "video/mp4": ".mp4", "video/webm": ".webm", "audio/ogg": ".ogg", "audio/mpeg": ".mp3", "application/x-tgsticker": ".tgs"}[source.MimeType]
 		if ext == "" {
 			ext = ".bin"
 		}
-		kind := "media"
+		fileKind := "media"
 		if source.Photo {
-			kind = "photo"
+			fileKind = "photo"
 			ext = ".jpg"
 		}
-		basename = fmt.Sprintf("%s_%d%s", kind, message.ID, ext)
+		basename = fmt.Sprintf("%s_%d%s", fileKind, message.ID, ext)
 	}
 	basename = safeName(basename, 110)
-	if kind == "text" {
-		if _, err := file.Write(payload); err != nil {
-			return "", false, errors.New("无法写入消息 JSON 临时文件")
+
+	var (
+		local  string
+		bytes  int64
+		digest []byte
+	)
+	inMemory := kind == "text" && c.UploadMode != "clouddrive"
+	if inMemory {
+		bytes = int64(len(payload))
+		if bytes == 0 || (limit > 0 && bytes > limit) {
+			return "", false, errors.New("Telegram 下载文件大小校验失败")
 		}
+		sum := sha256.Sum256(payload)
+		digest = sum[:]
 	} else {
-		if err := r.edit(ctx, "⬇️ 正在从 Telegram 下载\n"+command.Code(basename)); err != nil {
+		tempRoot := filepath.Join(s.root, "temp")
+		if err := os.MkdirAll(tempRoot, 0700); err != nil {
+			return "", false, errors.New("无法创建部署目录下的临时目录")
+		}
+		if err := s.checkSpace(tempRoot, max(source.Size, 64<<20)); err != nil {
 			return "", false, err
 		}
-		if err := s.download(ctx, r, source, file, temp, limit); err != nil {
+		temp, err := os.MkdirTemp(tempRoot, "webdav-")
+		if err != nil {
+			return "", false, errors.New("无法创建本地临时目录")
+		}
+		defer os.RemoveAll(temp)
+		local = filepath.Join(temp, "media")
+		file, err := os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err != nil {
+			return "", false, errors.New("无法创建临时媒体文件")
+		}
+		defer file.Close()
+		if kind == "text" {
+			if _, err := file.Write(payload); err != nil {
+				return "", false, errors.New("无法写入消息 JSON 临时文件")
+			}
+		} else {
+			if err := r.edit(ctx, "⬇️ 正在从 Telegram 下载\n"+command.Code(basename)); err != nil {
+				return "", false, err
+			}
+			if err := s.download(ctx, r, source, file, temp, limit); err != nil {
+				return "", false, err
+			}
+		}
+		stat, err := file.Stat()
+		if err != nil {
+			return "", false, errors.New("无法读取下载文件大小")
+		}
+		bytes = stat.Size()
+		if bytes == 0 || (limit > 0 && bytes > limit) || (source.Size > 0 && bytes != source.Size) {
+			return "", false, errors.New("Telegram 下载文件大小校验失败")
+		}
+		if err := s.checkSpace(temp, 0); err != nil {
 			return "", false, err
 		}
-	}
-	stat, err := file.Stat()
-	if err != nil {
-		return "", false, errors.New("无法读取下载文件大小")
-	}
-	bytes := stat.Size()
-	if bytes == 0 || (limit > 0 && bytes > limit) || (source.Size > 0 && bytes != source.Size) {
-		return "", false, errors.New("Telegram 下载文件大小校验失败")
-	}
-	if err := s.checkSpace(temp, 0); err != nil {
-		return "", false, err
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", false, errors.New("无法读取下载文件")
-	}
-	hash := sha256.New()
-	buffer := make([]byte, 64<<10)
-	for {
-		if ctx.Err() != nil {
-			return "", false, ctx.Err()
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return "", false, errors.New("无法读取下载文件")
 		}
-		n, e := file.Read(buffer)
-		if n > 0 {
-			_, _ = hash.Write(buffer[:n])
+		hash := sha256.New()
+		buffer := make([]byte, 64<<10)
+		for {
+			if ctx.Err() != nil {
+				return "", false, ctx.Err()
+			}
+			n, e := file.Read(buffer)
+			if n > 0 {
+				_, _ = hash.Write(buffer[:n])
+			}
+			if e == io.EOF {
+				break
+			}
+			if e != nil {
+				return "", false, errors.New("下载文件校验失败")
+			}
 		}
-		if e == io.EOF {
-			break
+		if err := file.Close(); err != nil {
+			return "", false, errors.New("关闭临时文件失败")
 		}
-		if e != nil {
-			return "", false, errors.New("下载文件校验失败")
-		}
-	}
-	if err := file.Close(); err != nil {
-		return "", false, errors.New("关闭临时文件失败")
+		digest = hash.Sum(nil)
 	}
 	date := dateKey(s.now())
 	directory := folder + "/" + strings.ReplaceAll(date, "-", "/")
 	if err := r.edit(ctx, "⬆️ 正在创建目录并上传 WebDAV…"); err != nil {
 		return "", false, err
 	}
-	if err := d.directory(ctx, directory); err != nil {
+	if err := s.ensureDirectory(ctx, &d, target, directory); err != nil {
 		return "", false, err
 	}
-	destination, err := d.destination(ctx, directory, basename, bytes, hash.Sum(nil), target, db.Uploads)
+	destination, err := d.destination(ctx, directory, basename, bytes, digest, target, db.Uploads)
 	var duplicate *duplicateFileError
 	recovered := kind == "text" && errors.As(err, &duplicate)
 	if recovered {
@@ -531,8 +588,10 @@ func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, mess
 	}
 	if recovered {
 		err = d.verify(ctx, destination, bytes)
+	} else if inMemory {
+		err = d.uploadBytes(ctx, payload, destination)
 	} else if c.UploadMode == "clouddrive" {
-		err = (cloudDriveClient{&d}).upload(ctx, local, destination, bytes, hash.Sum(nil), func(done, total int64) {
+		err = (cloudDriveClient{&d}).upload(ctx, local, destination, bytes, digest, func(done, total int64) {
 			update, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
 			parts := (total + cloudDriveChunkSize - 1) / cloudDriveChunkSize
@@ -547,12 +606,13 @@ func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, mess
 		err = d.upload(ctx, local, destination, bytes)
 	}
 	if err != nil {
+		s.invalidateDirectory(target, directory)
 		return "", false, err
 	}
 	if ctx.Err() != nil {
 		return "", false, ctx.Err()
 	}
-	row := Record{Date: date, ChatID: message.ChatID, ChatName: name, MessageID: message.ID, Filename: basename, RemotePath: destination, Bytes: bytes, SHA256: fmt.Sprintf("%x", hash.Sum(nil)), CreatedAt: s.now().UTC().Format(time.RFC3339Nano), Target: target, Kind: kind}
+	row := Record{Date: date, ChatID: message.ChatID, ChatName: name, MessageID: message.ID, Filename: basename, RemotePath: destination, Bytes: bytes, SHA256: fmt.Sprintf("%x", digest), CreatedAt: s.now().UTC().Format(time.RFC3339Nano), Target: target, Kind: kind}
 	if err := s.records.Update(func(db *Records) error {
 		for _, prev := range db.Uploads {
 			row.ID = max(row.ID, prev.ID)
@@ -590,18 +650,19 @@ func (s *service) download(ctx context.Context, r *request, source *bot.MediaSou
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	last := s.now()
-	check := func() error {
+	check := func() (int64, error) {
 		stat, err := file.Stat()
 		if err != nil {
-			return errors.New("无法检查下载大小")
+			return 0, errors.New("无法检查下载大小")
 		}
-		if limit > 0 && stat.Size() > limit {
-			return errors.New("文件超过配置上限")
+		size := stat.Size()
+		if limit > 0 && size > limit {
+			return size, errors.New("文件超过配置上限")
 		}
-		if err := s.checkSpace(temp, max(0, source.Size-stat.Size())); err != nil {
-			return err
+		if err := s.checkSpace(temp, max(0, source.Size-size)); err != nil {
+			return size, err
 		}
-		return nil
+		return size, nil
 	}
 	for {
 		select {
@@ -612,25 +673,24 @@ func (s *service) download(ctx context.Context, r *request, source *bot.MediaSou
 			if err != nil {
 				return errors.New("Telegram 下载失败")
 			}
-			return check()
+			_, err = check()
+			return err
 		case <-ctx.Done():
 			cancel()
 			<-done
 			return ctx.Err()
 		case <-ticker.C:
-			if err := check(); err != nil {
+			size, err := check()
+			if err != nil {
 				cancel()
 				<-done
 				return err
 			}
 			if s.now().Sub(last) >= 5*time.Second {
 				last = s.now()
-				stat, err := file.Stat()
-				if err == nil {
-					progress, stop := context.WithTimeout(ctx, 3*time.Second)
-					_ = r.edit(progress, fmt.Sprintf("⬇️ 下载中 · %.1f MiB", float64(stat.Size())/(1<<20)))
-					stop()
-				}
+				progress, stop := context.WithTimeout(ctx, 3*time.Second)
+				_ = r.edit(progress, fmt.Sprintf("⬇️ 下载中 · %.1f MiB", float64(size)/(1<<20)))
+				stop()
 			}
 		}
 	}

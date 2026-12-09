@@ -117,12 +117,16 @@ func ipReplacements(text string, policy IPPolicy) []ipReplacement {
 			position = end
 		}
 	}
-	scan(ipv6Candidate, func(b byte) bool { return wordByte(b) || b == ':' },
-		func(rest string) bool { return rest == "" || !(wordByte(rest[0]) || rest[0] == ':') }, 6)
-	scan(ipv4Candidate, func(b byte) bool { return wordByte(b) || b == '.' },
-		func(rest string) bool {
-			return rest == "" || !(wordByte(rest[0]) || (rest[0] == '.' && len(rest) > 1 && rest[1] >= '0' && rest[1] <= '9'))
-		}, 4)
+	if strings.IndexByte(text, ':') >= 0 {
+		scan(ipv6Candidate, func(b byte) bool { return wordByte(b) || b == ':' },
+			func(rest string) bool { return rest == "" || !(wordByte(rest[0]) || rest[0] == ':') }, 6)
+	}
+	if strings.IndexByte(text, '.') >= 0 {
+		scan(ipv4Candidate, func(b byte) bool { return wordByte(b) || b == '.' },
+			func(rest string) bool {
+				return rest == "" || !(wordByte(rest[0]) || (rest[0] == '.' && len(rest) > 1 && rest[1] >= '0' && rest[1] <= '9'))
+			}, 4)
+	}
 	for index := 1; index < len(found); index++ {
 		for back := index; back > 0 && found[back].start < found[back-1].start; back-- {
 			found[back], found[back-1] = found[back-1], found[back]
@@ -202,7 +206,17 @@ func applyIPReplacements(text string, items []ipReplacement) (string, bool) {
 }
 
 // utf16Len 是 Telegram 算实体偏移用的长度单位。
-func utf16Len(text string) int { return len(utf16.Encode([]rune(text))) }
+func utf16Len(text string) int {
+	n := 0
+	for _, r := range text {
+		if r >= 0x10000 {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
 
 // ipLink 判断一个链接会不会带出 IP：解码后含有 IP 地址，或者主机名本身就是 IP。
 func ipLink(value string) bool {
@@ -262,25 +276,39 @@ func redactMessage(text string, entities []tg.MessageEntityClass) (string, []tg.
 	}
 	var units []uint16
 	var kept []tg.MessageEntityClass
-	for _, entity := range entities {
+	copied := len(shifts) > 0
+	if copied {
+		kept = make([]tg.MessageEntityClass, 0, len(entities))
+	}
+	for i, entity := range entities {
 		offset, length := entity.GetOffset(), entity.GetLength()
+		drop := false
 		switch value := entity.(type) {
 		case *tg.MessageEntityTextURL:
 			if ipLink(value.URL) {
-				changed = true
-				continue
+				drop = true
 			}
 		case *tg.MessageEntityURL:
 			if units == nil {
 				units = utf16.Encode([]rune(text))
 			}
 			if offset >= 0 && offset+length <= len(units) && ipLink(string(utf16.Decode(units[offset:offset+length]))) {
-				changed = true
-				continue
+				drop = true
 			}
 		}
+		if drop {
+			changed = true
+			if !copied {
+				copied = true
+				kept = make([]tg.MessageEntityClass, 0, len(entities)-1)
+				kept = append(kept, entities[:i]...)
+			}
+			continue
+		}
 		if len(shifts) == 0 {
-			kept = append(kept, entity)
+			if copied {
+				kept = append(kept, entity)
+			}
 			continue
 		}
 		start := position(offset, false)
@@ -289,6 +317,9 @@ func redactMessage(text string, entities []tg.MessageEntityClass) (string, []tg.
 			continue
 		}
 		kept = append(kept, withRange(entity, start, finish-start))
+	}
+	if !copied {
+		return masked, entities, changed
 	}
 	return masked, kept, changed
 }

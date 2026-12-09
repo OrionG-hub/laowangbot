@@ -88,7 +88,7 @@ type App struct {
 	// foreign 是看别人消息的监听者（.sure、.sudo）。只在注册阶段添加，之后只读。
 	foreign          []ForeignListener
 	observers        []ForeignListener
-	shutdown         context.CancelFunc
+	shutdown         atomic.Pointer[context.CancelFunc]
 	restartRequested atomic.Bool
 	jobs             sync.WaitGroup
 	closeMu          sync.Mutex
@@ -212,7 +212,7 @@ func Prepare(ctx context.Context, options Options) (*App, error) {
 				}
 				return 0
 			}, Mark: func(peer tg.PeerClass, id int) {
-				app.seen.first(messageKey(bot.PeerID(peer), id), time.Now())
+				app.seen.first(messageKey(peer, id), time.Now())
 			}},
 		},
 	}
@@ -379,7 +379,10 @@ func (a *App) handle(ctx context.Context, entities tg.Entities, message tg.Messa
 	if client == nil {
 		return
 	}
-	if !edited && !a.seen.first(messageKey(bot.PeerID(plain.PeerID), plain.ID), time.Now()) {
+	if sentBeforeStart(plain.Date, a.Started) {
+		return
+	}
+	if !edited && !a.seen.first(messageKey(plain.PeerID, plain.ID), time.Now()) {
 		return
 	}
 	envelope, converted := bot.Envelope(plain, client.SelfID(), edited, a.peers)
@@ -581,15 +584,22 @@ func (a *App) Close() error {
 // Run 连接、认证、启动后台任务，然后持续处理更新，直到 ctx 结束。
 func (a *App) RequestRestart() {
 	a.restartRequested.Store(true)
-	if a.shutdown != nil {
-		a.shutdown()
+	if fn := a.shutdown.Load(); fn != nil {
+		(*fn)()
 	}
 }
 func (a *App) RestartRequested() bool { return a.restartRequested.Load() }
 func (a *App) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
-	a.shutdown = cancel
-	defer func() { cancel(); a.stopCommands(); a.jobs.Wait() }()
+	a.shutdown.Store(&cancel)
+	if a.restartRequested.Load() {
+		cancel()
+	}
+	defer func() {
+		cancel()
+		a.stopCommands()
+		a.waitJobs(3 * time.Second)
+	}()
 
 	return a.client.Run(ctx, func(ctx context.Context) error {
 		status, err := a.client.Auth().Status(ctx)
@@ -633,7 +643,6 @@ func (a *App) Run(ctx context.Context) error {
 				stop()
 			}()
 			err = a.gaps.Run(serving, a.client.API(), self.ID, updates.AuthOptions{IsBot: self.Bot})
-			a.stopCommands()
 			if result := a.hookResult.Load(); result != nil {
 				return *result
 			}
@@ -642,10 +651,25 @@ func (a *App) Run(ctx context.Context) error {
 			}
 			return err
 		}
-		err = a.gaps.Run(ctx, a.client.API(), self.ID, updates.AuthOptions{IsBot: self.Bot})
-		a.stopCommands()
-		return err
+		return a.gaps.Run(ctx, a.client.API(), self.ID, updates.AuthOptions{IsBot: self.Bot})
 	})
+}
+
+func (a *App) waitJobs(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		a.jobs.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		if a.Logger != nil {
+			a.Logger.Warn("runtime.jobs_wait_timeout", slog.Duration("timeout", timeout))
+		}
+	}
 }
 
 // stopCommands 在退出前掐断所有还在跑的命令，只等它们收尾一小会儿（子进程随之被杀掉），

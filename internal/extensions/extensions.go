@@ -82,6 +82,7 @@ func registerEntries(a *app.App, entries []compiled.Entry) error {
 		return err
 	}
 	registerManagement(a, plugin.Manager{Root: a.Root})
+	var subscribers []*runtime
 	for _, entry := range entries {
 		m := entry.Manifest
 		host, _ := hostbridge.Direct(a.Bot, m.Capabilities)
@@ -90,12 +91,9 @@ func registerEntries(a *app.App, entries []compiled.Entry) error {
 		a.OnClose(r.close)
 		for _, n := range m.Commands {
 			a.Registry.Register(&command.Command{Name: n, Description: "插件 " + m.Name, Handle: func(ctx context.Context, inv *command.Invocation) error {
-				event := messageEvent(inv.Message, inv.Client)
-				if inv.Client != nil {
-					event["self_id"] = strconv.FormatInt(inv.Client.SelfID(), 10)
-				}
-				raw, _ := json.Marshal(event)
-				response, e := r.call(ctx, pluginapi.Request{Version: 1, Type: "command", Command: inv.Command, Args: inv.Args, Text: inv.Text, Event: raw})
+				evObj := buildEvent(inv.Message, inv.Client)
+				raw, _ := json.Marshal(evObj)
+				response, e := r.call(ctx, pluginapi.Request{Version: 1, Type: "command", Command: inv.Command, Args: inv.Args, Text: inv.Text, Event: raw, EventObj: &evObj})
 				if e != nil {
 					return e
 				}
@@ -129,32 +127,47 @@ func registerEntries(a *app.App, entries []compiled.Entry) error {
 			}})
 		}
 		if len(m.Events) > 0 {
-			a.OnIncoming(func(ctx context.Context, c *bot.Client, msg *bot.Message) bool {
-				if msg.Edited && !slices.Contains(m.Events, "edited") {
-					return false
-				}
-				if msg.Out && !slices.Contains(m.Events, "outgoing") {
-					return false
-				}
-				if !msg.Out && !slices.Contains(m.Events, "message") {
-					return false
-				}
-				r.observeIngress(messageDate(msg))
-				evObj := buildEvent(msg, c)
-				if m.Name == "monitor" {
-					if f := r.filter.Load(); f != nil && !f.(func(pluginapi.Event) bool)(evObj) {
-						r.stats.filtered.Add(1)
-						return false
-					}
-				}
-				raw, _ := json.Marshal(evObj)
-				if err := r.enqueue(ctx, event{request: pluginapi.Request{Version: 1, Type: "event", Event: raw}, client: c, message: msg, prefiltered: m.Name == "monitor"}); err != nil && a.Logger != nil {
-					a.Logger.Warn("plugin.event_enqueue_failed", "plugin", m.Name, "error", err)
-				}
-				return false
-			})
+			subscribers = append(subscribers, r)
 		}
 		a.Registry.AddJob(r.run)
+	}
+	if len(subscribers) > 0 {
+		a.OnIncoming(func(ctx context.Context, c *bot.Client, msg *bot.Message) bool {
+			var (
+				evObj pluginapi.Event
+				built bool
+			)
+			for _, r := range subscribers {
+				m := r.manifest
+				if msg.Edited && !slices.Contains(m.Events, "edited") {
+					continue
+				}
+				if msg.Out && !slices.Contains(m.Events, "outgoing") {
+					continue
+				}
+				if !msg.Out && !slices.Contains(m.Events, "message") {
+					continue
+				}
+				r.observeIngress(messageDate(msg))
+				if !built {
+					evObj = buildEvent(msg, c)
+					built = true
+				}
+				prefiltered := false
+				if f := r.filter.Load(); f != nil {
+					prefiltered = true
+					if !f.(func(pluginapi.Event) bool)(evObj) {
+						r.stats.filtered.Add(1)
+						continue
+					}
+				}
+				evCopy := evObj
+				if err := r.enqueue(ctx, event{request: pluginapi.Request{Version: 1, Type: "event", EventObj: &evCopy}, client: c, message: msg, prefiltered: prefiltered}); err != nil && a.Logger != nil {
+					a.Logger.Warn("plugin.event_enqueue_failed", "plugin", m.Name, "error", err)
+				}
+			}
+			return false
+		})
 	}
 	return nil
 }
@@ -245,7 +258,7 @@ func (r *runtime) call(ctx context.Context, q pluginapi.Request) (response plugi
 	// Invoke synchronously: cooperative timeout never detaches work or permits overlap.
 	started := time.Now()
 	response = r.instance.Handle(ctx, q)
-	if q.Type != "event" || r.filter.Load() == nil {
+	if q.Type == "command" || r.filter.Load() == nil {
 		if f, ok := r.instance.(pluginapi.EventFilter); ok {
 			r.filter.Store(f.EventFilter())
 		}
@@ -265,11 +278,7 @@ func (r *runtime) call(ctx context.Context, q pluginapi.Request) (response plugi
 	if len(response.Messages) > 20 {
 		return response, errors.New("too many response messages")
 	}
-	data, e := json.Marshal(response)
-	if e != nil {
-		return response, e
-	}
-	if len(data) > plugin.MaxOutput {
+	if responseSize(response) > plugin.MaxOutput {
 		return response, errors.New("plugin response too large")
 	}
 	if response.Error != "" {
@@ -278,8 +287,25 @@ func (r *runtime) call(ctx context.Context, q pluginapi.Request) (response plugi
 	return response, nil
 }
 
+func responseSize(r pluginapi.Response) int {
+	n := 32 + len(r.Text) + len(r.Error)
+	for _, m := range r.Messages {
+		n += 32 + len(m.ChatID) + len(m.Text)
+	}
+	return n
+}
+
 // Backpressure preserves admitted events rather than discarding them at capacity.
 func (r *runtime) enqueue(ctx context.Context, ev event) error {
+	if !ev.prefiltered {
+		if f := r.filter.Load(); f != nil {
+			input, err := ev.request.DecodeEvent()
+			if err == nil && !f.(func(pluginapi.Event) bool)(input) {
+				r.stats.filtered.Add(1)
+				return nil
+			}
+		}
+	}
 	if r.manifest.Name != "monitor" {
 		select {
 		case r.queue <- ev:
@@ -289,16 +315,6 @@ func (r *runtime) enqueue(ctx context.Context, ev event) error {
 				r.logger.Warn("plugin.event_dropped", "plugin", r.manifest.Name)
 			}
 			return nil
-		}
-	}
-
-	if !ev.prefiltered {
-		if f := r.filter.Load(); f != nil {
-			var input pluginapi.Event
-			if json.Unmarshal(ev.request.Event, &input) == nil && !f.(func(pluginapi.Event) bool)(input) {
-				r.stats.filtered.Add(1)
-				return nil
-			}
 		}
 	}
 	select {
@@ -447,7 +463,7 @@ func messageDate(m *bot.Message) int {
 }
 
 func sendFor(ctx context.Context, c *bot.Client, r pluginapi.Response, m plugin.Manifest) error {
-	if len(m.Capabilities) > 0 && len(r.Messages) > 0 && !slices.Contains(m.Capabilities, "send") {
+	if len(r.Messages) > 0 && !slices.Contains(m.Capabilities, "send") {
 		return fmt.Errorf("plugin %s lacks send capability", m.Name)
 	}
 	return send(ctx, c, r)

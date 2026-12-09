@@ -11,6 +11,31 @@ import (
 	"time"
 )
 
+// EventFilter snapshots pmcaptcha's gate state under p.mu so group/channel
+// traffic is dropped at ingress before entering the event queue.
+func (p *Plugin) EventFilter() func(api.Event) bool {
+	p.mu.Lock()
+	enabled := p.config.Enabled
+	addFolder := contains(p.config.Pass, "add_folder")
+	p.mu.Unlock()
+	if !enabled {
+		return func(api.Event) bool { return false }
+	}
+	return func(ev api.Event) bool {
+		if ev.Edited {
+			return false
+		}
+		if ev.ChannelDM && ev.Out && addFolder {
+			return true
+		}
+		id, err := strconv.ParseInt(ev.ChatID, 10, 64)
+		if err != nil || id <= 0 || id == 777000 || ev.ChatID == ev.SelfID {
+			return false
+		}
+		return true
+	}
+}
+
 func (p *Plugin) event(ctx context.Context, ev api.Event) error {
 	if !p.config.Enabled || ev.Edited {
 		return nil

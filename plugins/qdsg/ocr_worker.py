@@ -316,55 +316,89 @@ def score_text(text):
     return score
 
 
-def main():
-    b64_data = sys.stdin.read().strip()
+def recognize_bytes(ocr, img_bytes):
+    ocr.set_ranges("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
+    # 原图识别；4位字母数字高置信命中时直接早停，避免3次多余 OpenCV 解码与 ONNX 推理
+    res_raw = fix_common_errors(ocr.classification(img_bytes))
+    if len(res_raw) == 4 and res_raw.isalnum():
+        return {
+            "success": True,
+            "result": res_raw,
+            "debug": {"raw": res_raw, "early_exit": True}
+        }
+
+    # 旧版清洗识别
+    enhanced_bytes_1 = clean_multi_char(img_bytes)
+    res_enhanced_1 = fix_common_errors(ocr.classification(enhanced_bytes_1))
+
+    # 图1方向增强
+    enhanced_bytes_2 = clean_multi_char_v2(img_bytes)
+    res_enhanced_2 = fix_common_errors(ocr.classification(enhanced_bytes_2))
+
+    # 图2方向增强
+    enhanced_bytes_3 = clean_multi_char_v3(img_bytes)
+    res_enhanced_3 = fix_common_errors(ocr.classification(enhanced_bytes_3))
+
+    candidates = [res_raw, res_enhanced_1, res_enhanced_2, res_enhanced_3]
+    best_multi = max(candidates, key=score_text)
+
+    if len(best_multi) >= 3:
+        final_res = best_multi
+    else:
+        cleaned_bytes = clean_single_digit(img_bytes)
+        ocr.set_ranges("0123456789")
+        res_clean = ocr.classification(cleaned_bytes)
+        final_res = res_clean if res_clean else best_multi
+
+    return {
+        "success": True,
+        "result": final_res,
+        "debug": {
+            "raw": res_raw,
+            "multi_v1": res_enhanced_1,
+            "multi_v2": res_enhanced_2,
+            "multi_v3": res_enhanced_3
+        }
+    }
+
+
+def main():
+    daemon = "--daemon" in sys.argv[1:]
+    try:
+        ocr = ddddocr.DdddOcr(show_ad=False)
+    except Exception as e:
+        print(json.dumps({
+            "success": False,
+            "error": str(e),
+            "trace": traceback.format_exc()
+        }), flush=True)
+        sys.exit(1)
+
+    if daemon:
+        print(json.dumps({"ready": True}), flush=True)
+        for line in sys.stdin:
+            b64_data = line.strip()
+            if not b64_data:
+                continue
+            try:
+                img_bytes = base64.b64decode(b64_data)
+                print(json.dumps(recognize_bytes(ocr, img_bytes)), flush=True)
+            except Exception as e:
+                print(json.dumps({
+                    "success": False,
+                    "error": str(e),
+                    "trace": traceback.format_exc()
+                }), flush=True)
+        return
+
+    b64_data = sys.stdin.read().strip()
     if not b64_data:
         sys.exit(1)
 
     try:
         img_bytes = base64.b64decode(b64_data)
-
-        ocr = ddddocr.DdddOcr(show_ad=False)
-        ocr.set_ranges("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
-
-        # 原图识别
-        res_raw = fix_common_errors(ocr.classification(img_bytes))
-
-        # 旧版清洗识别
-        enhanced_bytes_1 = clean_multi_char(img_bytes)
-        res_enhanced_1 = fix_common_errors(ocr.classification(enhanced_bytes_1))
-
-        # 图1方向增强
-        enhanced_bytes_2 = clean_multi_char_v2(img_bytes)
-        res_enhanced_2 = fix_common_errors(ocr.classification(enhanced_bytes_2))
-
-        # 图2方向增强
-        enhanced_bytes_3 = clean_multi_char_v3(img_bytes)
-        res_enhanced_3 = fix_common_errors(ocr.classification(enhanced_bytes_3))
-
-        candidates = [res_raw, res_enhanced_1, res_enhanced_2, res_enhanced_3]
-        best_multi = max(candidates, key=score_text)
-
-        if len(best_multi) >= 3:
-            final_res = best_multi
-        else:
-            cleaned_bytes = clean_single_digit(img_bytes)
-            ocr.set_ranges("0123456789")
-            res_clean = ocr.classification(cleaned_bytes)
-            final_res = res_clean if res_clean else best_multi
-
-        print(json.dumps({
-            "success": True,
-            "result": final_res,
-            "debug": {
-                "raw": res_raw,
-                "multi_v1": res_enhanced_1,
-                "multi_v2": res_enhanced_2,
-                "multi_v3": res_enhanced_3
-            }
-        }))
-
+        print(json.dumps(recognize_bytes(ocr, img_bytes)))
     except Exception as e:
         print(json.dumps({
             "success": False,

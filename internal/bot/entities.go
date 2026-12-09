@@ -33,27 +33,72 @@ func (r EntityRecorder) Handle(next tg.Invoker) telegram.InvokeFunc {
 }
 
 // remember 从应答里找出用户和群。gotd 把「多种可能的应答类型」装在只有一个字段的
-// Box 结构里（如 MessagesMessagesBox{Messages: ...}），所以应答本身和 Box 里装的值都要看。
+// Box 结构里（如 MessagesMessagesBox{Messages: ...}），优先用类型断言覆盖常见应答，
+// 避免热路径反射，未命中的类型再回退到反射。
 func (r EntityRecorder) remember(output bin.Decoder) {
-	candidates := []any{output}
+	switch box := output.(type) {
+	case *tg.UpdatesBox:
+		r.recordCandidate(box.Updates)
+		return
+	case *tg.MessagesMessagesBox:
+		r.recordCandidate(box.Messages)
+		return
+	case *tg.MessagesDialogsBox:
+		r.recordCandidate(box.Dialogs)
+		return
+	case *tg.MessagesChatsBox:
+		r.recordCandidate(box.Chats)
+		return
+	case *tg.ChannelsChannelParticipantsBox:
+		r.recordCandidate(box.ChannelParticipants)
+		return
+	case *tg.MessagesPeerDialogs:
+		r.recordCandidate(box)
+		return
+	case *tg.ContactsResolvedPeer:
+		r.recordCandidate(box)
+		return
+	case *tg.ContactsFound:
+		r.recordCandidate(box)
+		return
+	case *tg.ChannelsChannelParticipant:
+		r.recordCandidate(box)
+		return
+	case *tg.UserClassVector:
+		r.Peers.RememberUsers(box.Elems)
+		return
+	}
+
+	if r.recordCandidate(output) {
+		return
+	}
 	if value := reflect.ValueOf(output); value.Kind() == reflect.Pointer && !value.IsNil() && value.Elem().Kind() == reflect.Struct {
 		inner := value.Elem()
 		for index := 0; index < inner.NumField(); index++ {
 			field := inner.Field(index)
 			if field.Kind() == reflect.Interface && !field.IsNil() && field.CanInterface() {
-				candidates = append(candidates, field.Interface())
+				r.recordCandidate(field.Interface())
 			}
 		}
 	}
-	for _, candidate := range candidates {
-		if users, ok := candidate.(userCarrier); ok {
-			r.Peers.RememberUsers(users.GetUsers())
-		}
-		if chats, ok := candidate.(chatCarrier); ok {
-			r.Peers.RememberChats(chats.GetChats())
-		}
-		if vector, ok := candidate.(*tg.UserClassVector); ok {
-			r.Peers.RememberUsers(vector.Elems)
-		}
+}
+
+func (r EntityRecorder) recordCandidate(candidate any) bool {
+	if candidate == nil {
+		return false
 	}
+	matched := false
+	if users, ok := candidate.(userCarrier); ok {
+		r.Peers.RememberUsers(users.GetUsers())
+		matched = true
+	}
+	if chats, ok := candidate.(chatCarrier); ok {
+		r.Peers.RememberChats(chats.GetChats())
+		matched = true
+	}
+	if vector, ok := candidate.(*tg.UserClassVector); ok {
+		r.Peers.RememberUsers(vector.Elems)
+		matched = true
+	}
+	return matched
 }

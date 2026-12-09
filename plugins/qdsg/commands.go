@@ -456,6 +456,7 @@ func (p *Plugin) command(ctx context.Context, a []string, event json.RawMessage)
 		if e := p.save(); e != nil {
 			return "", e
 		}
+		p.signalScheduler()
 		return "已保存", nil
 	}
 	switch sub {

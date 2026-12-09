@@ -14,13 +14,22 @@ import (
 	"time"
 )
 
-var successRE = regexp.MustCompile("(?i)签到成功|今日已经签到|已经签到|已签到|\\bsuccess(?:ful(?:ly)?)?\\b|获得了?\\s*[0-9]+\\s*积分")
-var failureRE = regexp.MustCompile("(?i)\\bunsuccessful(?:ly)?\\b|\\bnot\\s+(?:a\\s+)?success(?:ful(?:ly)?)?\\b|未签到成功|签到未成功|签到不成功|签到失败|验证失败|回答错误|选择错误|已过期|验证超时|不正确|重新生成")
+var (
+	successRE     = regexp.MustCompile("(?i)签到成功|今日已经签到|已经签到|已签到|\\bsuccess(?:ful(?:ly)?)?\\b|获得了?\\s*[0-9]+\\s*积分")
+	failureRE     = regexp.MustCompile("(?i)\\bunsuccessful(?:ly)?\\b|\\bnot\\s+(?:a\\s+)?success(?:ful(?:ly)?)?\\b|未签到成功|签到未成功|签到不成功|签到失败|验证失败|回答错误|选择错误|已过期|验证超时|不正确|重新生成")
+	arithREs      = []*regexp.Regexp{
+		regexp.MustCompile("(?:计算|算式|请算)[：:]?\\s*(-?[0-9]+)\\s*([+*/-])\\s*(-?[0-9]+)"),
+		regexp.MustCompile("(-?[0-9]+)\\s*([+*/-])\\s*(-?[0-9]+)\\s*(?:=|等于)"),
+	}
+	arithReplacer = strings.NewReplacer("×", "*", "✕", "*", "✖", "*", "÷", "/", "−", "-", "–", "-", "—", "-", "＋", "+")
+	rightToLeftRE = regexp.MustCompile("从\\s*右往左")
+	cfTurnstileRE = regexp.MustCompile("https://tgbot\\.lyrebirdemby\\.com/turnstile[^\\s<>]+")
+)
 
 func arithmetic(s string) (string, bool) {
-	s = strings.NewReplacer("×", "*", "✕", "*", "✖", "*", "÷", "/", "−", "-", "–", "-", "—", "-", "＋", "+").Replace(s)
-	for _, pat := range []string{"(?:计算|算式|请算)[：:]?\\s*(-?[0-9]+)\\s*([+*/-])\\s*(-?[0-9]+)", "(-?[0-9]+)\\s*([+*/-])\\s*(-?[0-9]+)\\s*(?:=|等于)"} {
-		m := regexp.MustCompile(pat).FindStringSubmatch(s)
+	s = arithReplacer.Replace(s)
+	for _, re := range arithREs {
+		m := re.FindStringSubmatch(s)
 		if m == nil {
 			continue
 		}
@@ -121,7 +130,7 @@ func sequence(m api.Message) []string {
 			out = append(out, tok)
 		}
 	}
-	if regexp.MustCompile("从\\s*右往左").MatchString(m.Text) {
+	if rightToLeftRE.MatchString(m.Text) {
 		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 			out[i], out[j] = out[j], out[i]
 		}
@@ -161,6 +170,8 @@ func (c *cursor) fresh(m api.Message) bool {
 }
 func (p *Plugin) waitFresh(ctx context.Context, bot string, c *cursor, d time.Duration, predicate func(api.Message) bool) ([]api.Message, error) {
 	end := time.Now().Add(d)
+	poll := p.Poll
+	backoff := poll >= 200*time.Millisecond
 	for {
 		ms, e := p.history(ctx, bot)
 		if e != nil {
@@ -182,8 +193,15 @@ func (p *Plugin) waitFresh(ctx context.Context, bot string, c *cursor, d time.Du
 		if time.Now().After(end) {
 			return nil, errors.New("等待新消息或消息更新超时")
 		}
-		if e = sleep(ctx, p.Poll); e != nil {
+		wait := poll
+		if rem := time.Until(end); rem > 0 && rem < wait {
+			wait = rem
+		}
+		if e = sleep(ctx, wait); e != nil {
 			return nil, e
+		}
+		if backoff && poll < 2*time.Second {
+			poll = min(poll*3/2, 2*time.Second)
 		}
 	}
 }
@@ -259,7 +277,7 @@ func cfURL(m api.Message) string {
 			return u
 		}
 	}
-	return regexp.MustCompile("https://tgbot\\.lyrebirdemby\\.com/turnstile[^\\s<>]+").FindString(m.Text)
+	return cfTurnstileRE.FindString(m.Text)
 }
 func terminal(ms []api.Message) (string, error) {
 	for _, m := range ms {

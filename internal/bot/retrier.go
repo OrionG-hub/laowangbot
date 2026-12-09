@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"log/slog"
+	"math/rand/v2"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -44,8 +45,12 @@ func serverFailure(err error) bool {
 // Telegram 连续十个小时对部分群组回 PERSISTENT_TIMESTAMP_OUTDATED，那天记了 1230 次这样的重试，
 // 整个账号时不时卡住。
 func selfRecovering(input bin.Encoder) bool {
-	_, ok := input.(*tg.UpdatesGetChannelDifferenceRequest)
-	return ok
+	switch input.(type) {
+	case *tg.UpdatesGetChannelDifferenceRequest, *tg.UpdatesGetDifferenceRequest:
+		return true
+	default:
+		return false
+	}
 }
 
 // Handle 实现 telegram.Middleware。
@@ -81,9 +86,14 @@ func (f Retrier) Handle(next tg.Invoker) telegram.InvokeFunc {
 				wait = flood + time.Second
 				f.log("rpc.flood_wait", input, flood, attempt)
 			} else if serverFailure(err) {
-				wait = 2 * time.Second
+				backoff := time.Second << min(attempt-1, 3)
+				jitter := time.Duration(rand.IntN(500)) * time.Millisecond
+				wait = backoff + jitter
 				f.log("rpc.server_error", input, wait, attempt)
 			} else {
+				return err
+			}
+			if deadline, ok := ctx.Deadline(); ok && time.Now().Add(wait).After(deadline) {
 				return err
 			}
 			if sleepErr := sleep(ctx, wait); sleepErr != nil {

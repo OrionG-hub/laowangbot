@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"sync"
 	"time"
 
@@ -20,56 +19,106 @@ import (
 
 var errNoState = errors.New("update state does not exist")
 
-type document struct {
-	UserID   int64            `json:"userId"`
-	Pts      int              `json:"pts"`
-	Qts      int              `json:"qts"`
-	Date     int              `json:"date"`
-	Seq      int              `json:"seq"`
-	HasState bool             `json:"hasState"`
-	Channels map[string]int   `json:"channels"`
-	Chans    map[string]int64 `json:"channelHashes"`
-	Users    map[string]int64 `json:"userHashes"`
+type cursorDocument struct {
+	UserID   int64         `json:"userId"`
+	Pts      int           `json:"pts"`
+	Qts      int           `json:"qts"`
+	Date     int           `json:"date"`
+	Seq      int           `json:"seq"`
+	HasState bool          `json:"hasState"`
+	Channels map[int64]int `json:"channels"`
+}
+
+type hashDocument struct {
+	Chans map[int64]int64 `json:"channelHashes"`
+	Users map[int64]int64 `json:"userHashes"`
+}
+
+// legacyDocument 兼容旧版单文件 updates.json（游标与 hash 混存）。
+type legacyDocument struct {
+	cursorDocument
+	Chans map[int64]int64 `json:"channelHashes,omitempty"`
+	Users map[int64]int64 `json:"userHashes,omitempty"`
 }
 
 const (
-	maxUserHashes = 50000
-	maxChanHashes = 20000
+	maxUserHashes       = 50000
+	maxChanHashes       = 20000
+	cursorFlushInterval = 3 * time.Second
+	hashFlushInterval   = 30 * time.Second
 )
 
-// State 基于一个 JSON 文件实现 updates.StateStorage、
-// updates.ChannelAccessHasher 和 updates.UserAccessHasher。
+// State 基于两个独立 JSON 文件（高频游标 + 低频 access hash）实现
+// updates.StateStorage、updates.ChannelAccessHasher 和 updates.UserAccessHasher。
 type State struct {
 	path           string
-	mu             sync.Mutex
-	flushMu        sync.Mutex
-	doc            document
-	dirty          bool
-	flushScheduled bool
+	hashPath       string
+	mu             sync.RWMutex
+	cursorFlushMu  sync.Mutex
+	hashFlushMu    sync.Mutex
+	cursor         cursorDocument
+	hashes         hashDocument
+	cursorDirty    bool
+	hashDirty      bool
+	cursorSched    bool
+	hashSched      bool
 	closed         bool
-	timer          *time.Timer
+	cursorTimer    *time.Timer
+	hashTimer      *time.Timer
 }
 
 // Open 加载文件；文件不存在就从空状态开始。
+// 自动兼容旧版将 access hash 存放在主 updates.json 中的格式。
 func Open(path string) (*State, error) {
-	state := &State{path: path, doc: document{Channels: map[string]int{}, Chans: map[string]int64{}, Users: map[string]int64{}}}
+	state := &State{
+		path:     path,
+		hashPath: path + ".hashes",
+		cursor:   cursorDocument{Channels: map[int64]int{}},
+		hashes:   hashDocument{Chans: map[int64]int64{}, Users: map[int64]int64{}},
+	}
+	var legacyHashes bool
 	raw, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
 		return nil, err
 	default:
-		if err := json.Unmarshal(raw, &state.doc); err != nil {
+		var legacy legacyDocument
+		if err := json.Unmarshal(raw, &legacy); err != nil {
 			return nil, err
 		}
-		if state.doc.Channels == nil {
-			state.doc.Channels = map[string]int{}
+		state.cursor = legacy.cursorDocument
+		if state.cursor.Channels == nil {
+			state.cursor.Channels = map[int64]int{}
 		}
-		if state.doc.Chans == nil {
-			state.doc.Chans = map[string]int64{}
+		if len(legacy.Chans) > 0 {
+			state.hashes.Chans = legacy.Chans
+			legacyHashes = true
 		}
-		if state.doc.Users == nil {
-			state.doc.Users = map[string]int64{}
+		if len(legacy.Users) > 0 {
+			state.hashes.Users = legacy.Users
+			legacyHashes = true
+		}
+	}
+
+	hashRaw, err := os.ReadFile(state.hashPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if legacyHashes {
+			state.hashDirty = true
+		}
+	case err != nil:
+		return nil, err
+	default:
+		var hd hashDocument
+		if err := json.Unmarshal(hashRaw, &hd); err != nil {
+			return nil, err
+		}
+		for k, v := range hd.Chans {
+			state.hashes.Chans[k] = v
+		}
+		for k, v := range hd.Users {
+			state.hashes.Users[k] = v
 		}
 	}
 	return state, nil
@@ -79,110 +128,198 @@ func Open(path string) (*State, error) {
 func (s *State) Close() error {
 	s.mu.Lock()
 	s.closed = true
-	s.flushScheduled = false
-	if s.timer != nil {
-		s.timer.Stop()
+	s.cursorSched = false
+	s.hashSched = false
+	if s.cursorTimer != nil {
+		s.cursorTimer.Stop()
+	}
+	if s.hashTimer != nil {
+		s.hashTimer.Stop()
 	}
 	s.mu.Unlock()
-	return s.flush()
+	return errors.Join(s.flushCursor(), s.flushHashes())
 }
 
 // Flush 立即写入尚未写入的改动。
 func (s *State) Flush() error {
-	return s.flush()
+	return errors.Join(s.flushCursor(), s.flushHashes())
 }
 
-func (s *State) markDirty() {
+func (s *State) markCursorDirty() {
 	if s.closed {
 		return
 	}
-	s.dirty = true
-	if s.flushScheduled {
+	s.cursorDirty = true
+	if s.cursorSched {
 		return
 	}
-	s.flushScheduled = true
-	if s.timer == nil {
-		s.timer = time.AfterFunc(time.Second, func() {
+	s.cursorSched = true
+	if s.cursorTimer == nil {
+		s.cursorTimer = time.AfterFunc(cursorFlushInterval, func() {
 			s.mu.Lock()
-			s.flushScheduled = false
+			s.cursorSched = false
 			closed := s.closed
 			s.mu.Unlock()
 			if !closed {
-				_ = s.flush()
+				_ = s.flushCursor()
 			}
 		})
 	} else {
-		s.timer.Reset(time.Second)
+		s.cursorTimer.Reset(cursorFlushInterval)
 	}
 }
 
-func (s *State) flush() error {
-	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
-
-	s.mu.Lock()
-	if !s.dirty {
-		s.mu.Unlock()
-		return nil
+func (s *State) markHashDirty() {
+	if s.closed {
+		return
 	}
-	snap := s.snapshotLocked()
-	s.dirty = false
-	s.mu.Unlock()
+	s.hashDirty = true
+	if s.hashSched {
+		return
+	}
+	s.hashSched = true
+	if s.hashTimer == nil {
+		s.hashTimer = time.AfterFunc(hashFlushInterval, func() {
+			s.mu.Lock()
+			s.hashSched = false
+			closed := s.closed
+			s.mu.Unlock()
+			if !closed {
+				_ = s.flushHashes()
+			}
+		})
+	} else {
+		s.hashTimer.Reset(hashFlushInterval)
+	}
+}
 
-	encoded, err := json.Marshal(snap)
+func writeAtomicSync(path string, encoded []byte) error {
+	temporary := path + ".tmp"
+	f, err := os.OpenFile(temporary, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		s.restoreDirty()
 		return err
 	}
-	temporary := s.path + ".tmp"
-	if err := os.WriteFile(temporary, encoded, 0o600); err != nil {
-		s.restoreDirty()
-		return err
-	}
-	if err := os.Rename(temporary, s.path); err != nil {
+	if _, err := f.Write(encoded); err != nil {
+		_ = f.Close()
 		_ = os.Remove(temporary)
-		s.restoreDirty()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(temporary)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(temporary)
+		return err
+	}
+	if err := os.Rename(temporary, path); err != nil {
+		_ = os.Remove(temporary)
 		return err
 	}
 	return nil
 }
 
-func (s *State) restoreDirty() {
+func (s *State) flushCursor() error {
+	s.cursorFlushMu.Lock()
+	defer s.cursorFlushMu.Unlock()
+
+	s.mu.Lock()
+	if !s.cursorDirty {
+		s.mu.Unlock()
+		return nil
+	}
+	snap := s.snapshotCursorLocked()
+	s.cursorDirty = false
+	s.mu.Unlock()
+
+	encoded, err := json.Marshal(snap)
+	if err != nil {
+		s.restoreCursorDirty()
+		return err
+	}
+	if err := writeAtomicSync(s.path, encoded); err != nil {
+		s.restoreCursorDirty()
+		return err
+	}
+	return nil
+}
+
+func (s *State) flushHashes() error {
+	s.hashFlushMu.Lock()
+	defer s.hashFlushMu.Unlock()
+
+	s.mu.Lock()
+	if !s.hashDirty {
+		s.mu.Unlock()
+		return nil
+	}
+	snap := s.snapshotHashesLocked()
+	s.hashDirty = false
+	s.mu.Unlock()
+
+	encoded, err := json.Marshal(snap)
+	if err != nil {
+		s.restoreHashDirty()
+		return err
+	}
+	if err := writeAtomicSync(s.hashPath, encoded); err != nil {
+		s.restoreHashDirty()
+		return err
+	}
+	return nil
+}
+
+func (s *State) restoreCursorDirty() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.dirty = true
+	s.cursorDirty = true
 	if !s.closed {
-		s.markDirty()
+		s.markCursorDirty()
 	}
 }
 
-func (s *State) snapshotLocked() document {
-	channels := make(map[string]int, len(s.doc.Channels))
-	for k, v := range s.doc.Channels {
+func (s *State) restoreHashDirty() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hashDirty = true
+	if !s.closed {
+		s.markHashDirty()
+	}
+}
+
+func (s *State) snapshotCursorLocked() cursorDocument {
+	channels := make(map[int64]int, len(s.cursor.Channels))
+	for k, v := range s.cursor.Channels {
 		channels[k] = v
 	}
-	chans := make(map[string]int64, len(s.doc.Chans))
-	for k, v := range s.doc.Chans {
-		chans[k] = v
-	}
-	users := make(map[string]int64, len(s.doc.Users))
-	for k, v := range s.doc.Users {
-		users[k] = v
-	}
-	return document{
-		UserID:   s.doc.UserID,
-		Pts:      s.doc.Pts,
-		Qts:      s.doc.Qts,
-		Date:     s.doc.Date,
-		Seq:      s.doc.Seq,
-		HasState: s.doc.HasState,
+	return cursorDocument{
+		UserID:   s.cursor.UserID,
+		Pts:      s.cursor.Pts,
+		Qts:      s.cursor.Qts,
+		Date:     s.cursor.Date,
+		Seq:      s.cursor.Seq,
+		HasState: s.cursor.HasState,
 		Channels: channels,
-		Chans:    chans,
-		Users:    users,
 	}
 }
 
-func evictExcess(m map[string]int64, limit int) {
+func (s *State) snapshotHashesLocked() hashDocument {
+	chans := make(map[int64]int64, len(s.hashes.Chans))
+	for k, v := range s.hashes.Chans {
+		chans[k] = v
+	}
+	users := make(map[int64]int64, len(s.hashes.Users))
+	for k, v := range s.hashes.Users {
+		users[k] = v
+	}
+	return hashDocument{
+		Chans: chans,
+		Users: users,
+	}
+}
+
+func evictExcess(m map[int64]int64, limit int) {
 	if len(m) < limit {
 		return
 	}
@@ -199,84 +336,80 @@ func evictExcess(m map[string]int64, limit int) {
 	}
 }
 
-func key(id int64) string { return strconv.FormatInt(id, 10) }
-
 func (s *State) GetState(ctx context.Context, userID int64) (updates.State, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.doc.HasState || s.doc.UserID != userID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.cursor.HasState || s.cursor.UserID != userID {
 		return updates.State{}, false, nil
 	}
-	return updates.State{Pts: s.doc.Pts, Qts: s.doc.Qts, Date: s.doc.Date, Seq: s.doc.Seq}, true, nil
+	return updates.State{Pts: s.cursor.Pts, Qts: s.cursor.Qts, Date: s.cursor.Date, Seq: s.cursor.Seq}, true, nil
 }
 
 func (s *State) SetState(ctx context.Context, userID int64, state updates.State) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.doc.UserID, s.doc.HasState = userID, true
-	s.doc.Pts, s.doc.Qts, s.doc.Date, s.doc.Seq = state.Pts, state.Qts, state.Date, state.Seq
-	s.doc.Channels = map[string]int{}
-	s.markDirty()
+	s.cursor.UserID, s.cursor.HasState = userID, true
+	s.cursor.Pts, s.cursor.Qts, s.cursor.Date, s.cursor.Seq = state.Pts, state.Qts, state.Date, state.Seq
+	s.cursor.Channels = map[int64]int{}
+	s.markCursorDirty()
 	return nil
 }
 
 func (s *State) setField(userID int64, set func()) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.doc.HasState || s.doc.UserID != userID {
+	if !s.cursor.HasState || s.cursor.UserID != userID {
 		return errNoState
 	}
 	set()
-	s.markDirty()
+	s.markCursorDirty()
 	return nil
 }
 
 func (s *State) SetPts(ctx context.Context, userID int64, pts int) error {
-	return s.setField(userID, func() { s.doc.Pts = pts })
+	return s.setField(userID, func() { s.cursor.Pts = pts })
 }
 func (s *State) SetQts(ctx context.Context, userID int64, qts int) error {
-	return s.setField(userID, func() { s.doc.Qts = qts })
+	return s.setField(userID, func() { s.cursor.Qts = qts })
 }
 func (s *State) SetDate(ctx context.Context, userID int64, date int) error {
-	return s.setField(userID, func() { s.doc.Date = date })
+	return s.setField(userID, func() { s.cursor.Date = date })
 }
 func (s *State) SetSeq(ctx context.Context, userID int64, seq int) error {
-	return s.setField(userID, func() { s.doc.Seq = seq })
+	return s.setField(userID, func() { s.cursor.Seq = seq })
 }
 func (s *State) SetDateSeq(ctx context.Context, userID int64, date, seq int) error {
-	return s.setField(userID, func() { s.doc.Date, s.doc.Seq = date, seq })
+	return s.setField(userID, func() { s.cursor.Date, s.cursor.Seq = date, seq })
 }
 
 func (s *State) GetChannelPts(ctx context.Context, userID, channelID int64) (int, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.doc.UserID != userID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cursor.UserID != userID {
 		return 0, false, nil
 	}
-	pts, ok := s.doc.Channels[key(channelID)]
+	pts, ok := s.cursor.Channels[channelID]
 	return pts, ok, nil
 }
 
 func (s *State) SetChannelPts(ctx context.Context, userID, channelID int64, pts int) error {
-	return s.setField(userID, func() { s.doc.Channels[key(channelID)] = pts })
+	return s.setField(userID, func() { s.cursor.Channels[channelID] = pts })
 }
 
 func (s *State) ForEachChannels(ctx context.Context, userID int64, visit func(ctx context.Context, channelID int64, pts int) error) error {
-	s.mu.Lock()
+	s.mu.RLock()
 	type entry struct {
 		id  int64
 		pts int
 	}
 	var entries []entry
-	if s.doc.UserID == userID {
-		for id, pts := range s.doc.Channels {
-			parsed, err := strconv.ParseInt(id, 10, 64)
-			if err == nil {
-				entries = append(entries, entry{parsed, pts})
-			}
+	if s.cursor.UserID == userID {
+		entries = make([]entry, 0, len(s.cursor.Channels))
+		for id, pts := range s.cursor.Channels {
+			entries = append(entries, entry{id, pts})
 		}
 	}
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	sort.Slice(entries, func(a, b int) bool { return entries[a].id < entries[b].id })
 	for _, item := range entries {
 		if err := visit(ctx, item.id, item.pts); err != nil {
@@ -289,42 +422,40 @@ func (s *State) ForEachChannels(ctx context.Context, userID int64, visit func(ct
 func (s *State) SetChannelAccessHash(ctx context.Context, userID, channelID, accessHash int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	k := key(channelID)
-	if old, ok := s.doc.Chans[k]; !ok || old != accessHash {
+	if old, ok := s.hashes.Chans[channelID]; !ok || old != accessHash {
 		if !ok {
-			evictExcess(s.doc.Chans, maxChanHashes)
+			evictExcess(s.hashes.Chans, maxChanHashes)
 		}
-		s.doc.Chans[k] = accessHash
-		s.markDirty()
+		s.hashes.Chans[channelID] = accessHash
+		s.markHashDirty()
 	}
 	return nil
 }
 
 func (s *State) GetChannelAccessHash(ctx context.Context, userID, channelID int64) (int64, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	hash, ok := s.doc.Chans[key(channelID)]
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	hash, ok := s.hashes.Chans[channelID]
 	return hash, ok, nil
 }
 
 func (s *State) SetUserAccessHash(ctx context.Context, userID, targetUserID, accessHash int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	k := key(targetUserID)
-	if old, ok := s.doc.Users[k]; !ok || old != accessHash {
+	if old, ok := s.hashes.Users[targetUserID]; !ok || old != accessHash {
 		if !ok {
-			evictExcess(s.doc.Users, maxUserHashes)
+			evictExcess(s.hashes.Users, maxUserHashes)
 		}
-		s.doc.Users[k] = accessHash
-		s.markDirty()
+		s.hashes.Users[targetUserID] = accessHash
+		s.markHashDirty()
 	}
 	return nil
 }
 
 func (s *State) GetUserAccessHash(ctx context.Context, userID, targetUserID int64) (int64, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	hash, ok := s.doc.Users[key(targetUserID)]
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	hash, ok := s.hashes.Users[targetUserID]
 	return hash, ok, nil
 }
 

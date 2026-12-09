@@ -36,8 +36,10 @@ type Client struct {
 	upload *uploader.Uploader
 
 	// dcConns 保存下载时额外打开的数据中心连接。
-	dcMu    sync.Mutex
-	dcConns map[int]*dcConnection
+	dcMu      sync.Mutex
+	dcConns   map[int]*dcConnection
+	dcDialing map[int]*dcDialCall
+	dcClosed  bool
 }
 
 // FromAPI 只用一个 RPC 接口构造客户端，没有底层连接。
@@ -120,12 +122,17 @@ func (c *Client) ResolveTarget(ctx context.Context, target string) (tg.InputPeer
 
 // ResolveUsername 把公开用户名解析成 peer，并记下回复里带的实体。
 func (c *Client) ResolveUsername(ctx context.Context, username string) (tg.InputPeerClass, error) {
-	resolved, err := c.api.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: strings.TrimPrefix(username, "@")})
+	clean := strings.TrimPrefix(strings.TrimSpace(username), "@")
+	if cached, ok := c.peers.LookupUsername(clean); ok {
+		return cached, nil
+	}
+	resolved, err := c.api.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: clean})
 	if err != nil {
 		return nil, err
 	}
 	c.peers.RememberUsers(resolved.Users)
 	c.peers.RememberChats(resolved.Chats)
+	c.peers.RememberUsername(clean, resolved.Peer)
 	return c.InputPeer(resolved.Peer)
 }
 
@@ -222,9 +229,17 @@ func (c *Client) SendHTMLRaw(ctx context.Context, peer tg.InputPeerClass, text s
 	return id, updates, err
 }
 
-// SendText 按原样发送文本。
+// SendText 按原样发送文本（不走 HTML 转义和解析）。
 func (c *Client) SendText(ctx context.Context, peer tg.InputPeerClass, text string, options SendOptions) (int, error) {
-	return c.SendHTML(ctx, peer, Escape(text), options)
+	request := &tg.MessagesSendMessageRequest{Peer: peer, Message: text, RandomID: rand.Int64(), NoWebpage: !options.LinkPreview, Silent: options.Silent}
+	if options.ReplyTo > 0 {
+		request.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: options.ReplyTo})
+	}
+	updates, err := c.api.MessagesSendMessage(ctx, request)
+	if err != nil {
+		return 0, err
+	}
+	return unpack.MessageID(updates, nil)
 }
 
 // SendRaw 按原文发一条消息（不解析 HTML），可以带格式实体，返回新消息的编号。
@@ -282,9 +297,18 @@ func (c *Client) Edit(ctx context.Context, message *Message, text string) error 
 	return c.EditMessage(ctx, peer, message.ID, text, false)
 }
 
-// EditText 用原样文本替换消息文本。
+// EditText 用原样文本替换消息文本（不走 HTML 转义和解析）。
 func (c *Client) EditText(ctx context.Context, message *Message, text string) error {
-	return c.Edit(ctx, message, Escape(text))
+	peer, err := c.InputPeer(message.Peer)
+	if err != nil {
+		return err
+	}
+	request := &tg.MessagesEditMessageRequest{Peer: peer, ID: message.ID, NoWebpage: true}
+	request.SetMessage(text)
+	if _, err := c.api.MessagesEditMessage(ctx, request); err != nil && !tgerr.Is(err, "MESSAGE_NOT_MODIFIED") {
+		return err
+	}
+	return nil
 }
 
 // Reply 发一条新消息，回复给定的那条。

@@ -51,7 +51,7 @@ var rootFiles = []string{"config.json", "gotd-session.json", ".env"}
 // config.json 里的会话；如果留着一个旧的，就以旧的为准。把某人的
 // config.json 恢复到一个还放着另一个账号 gotd-session.json 的目录里，
 // 程序会悄无声息地继续以那个账号运行。
-var stale = []string{"gotd-session.json", "updates.json"}
+var stale = []string{"gotd-session.json", "updates.json", "updates.json.hashes"}
 
 // ErrExists 表示目标目录里已经有账号，而调用方没有要求替换。
 var ErrExists = errors.New("this directory already has an account; restoring would replace it")

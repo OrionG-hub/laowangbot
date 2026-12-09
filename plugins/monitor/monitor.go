@@ -154,17 +154,14 @@ func (m *Monitor) Handle(ctx context.Context, r api.Request) api.Response {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := api.Response{Version: api.Version}
-	var e api.Event
-	if len(r.Event) > 0 {
-		if err := json.Unmarshal(r.Event, &e); err != nil {
-			out.Error = err.Error()
-			return out
-		}
+	e, err := r.DecodeEvent()
+	if err != nil {
+		out.Error = err.Error()
+		return out
 	}
 	if e.SelfID != "" {
 		m.owner = e.SelfID
 	}
-	var err error
 	switch r.Type {
 	case "command":
 		args := r.Args

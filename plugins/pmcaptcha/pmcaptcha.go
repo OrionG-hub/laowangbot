@@ -4,7 +4,6 @@ package pmcaptcha
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	api "github.com/OrionG-hub/laowangbot/pkg/pluginapi"
@@ -75,11 +74,7 @@ func (p *Plugin) Handle(ctx context.Context, r api.Request) api.Response {
 		out.Error = "插件已关闭"
 		return out
 	}
-	var ev api.Event
-	var err error
-	if len(r.Event) > 0 {
-		err = json.Unmarshal(r.Event, &ev)
-	}
+	ev, err := r.DecodeEvent()
 	if err == nil {
 		switch r.Type {
 		case "event":

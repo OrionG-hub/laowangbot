@@ -1,6 +1,7 @@
 package qdsg
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	_ "embed"
@@ -59,15 +60,62 @@ func safeHTTPError(e error) string {
 	}
 	return e.Error()
 }
-func (p *Plugin) localOCR(ctx context.Context, img []byte) (string, error) {
-	py := os.Getenv("QDSG_PYTHON")
-	if py == "" {
-		py = filepath.Join(p.dir, ".venv", "bin", "python")
-		if _, e := os.Stat(py); e != nil {
-			py = "python3"
+const (
+	maxOCROutput   = 64 << 10
+	ocrIdleTimeout = 2 * time.Minute
+)
+
+type ocrDaemon struct {
+	py     string
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout *bufio.Reader
+	cancel context.CancelFunc
+	timer  *time.Timer
+}
+
+func (d *ocrDaemon) stop() {
+	if d == nil {
+		return
+	}
+	if d.timer != nil {
+		d.timer.Stop()
+	}
+	_ = d.stdin.Close()
+	d.cancel()
+	_ = d.cmd.Wait()
+}
+
+type boundedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > b.limit {
+		return 0, errors.New("OCR output limit exceeded")
+	}
+	return b.buf.Write(p)
+}
+
+func (p *Plugin) closeOCR() {
+	p.ocrMu.Lock()
+	d := p.ocrWorker
+	p.ocrWorker = nil
+	p.ocrMu.Unlock()
+	d.stop()
+}
+
+func (p *Plugin) ensureOCRScript() (string, error) {
+	script := filepath.Join(p.dir, "ocr_worker.py")
+	p.ocrMu.Lock()
+	ready := p.ocrScript
+	p.ocrMu.Unlock()
+	if ready {
+		if _, err := os.Stat(script); err == nil {
+			return script, nil
 		}
 	}
-	script := filepath.Join(p.dir, "ocr_worker.py")
 	if existing, err := os.ReadFile(script); err != nil || string(existing) != ocrScript {
 		tmp, err := os.CreateTemp(p.dir, ".ocr_worker_*.py")
 		if err != nil {
@@ -93,21 +141,159 @@ func (p *Plugin) localOCR(ctx context.Context, img []byte) (string, error) {
 			return "", err
 		}
 	}
+	p.ocrMu.Lock()
+	p.ocrScript = true
+	p.ocrMu.Unlock()
+	return script, nil
+}
+
+func (p *Plugin) localOCRDaemon(ctx context.Context, py, script string, encoded string) ([]byte, error) {
+	p.ocrMu.Lock()
+	defer p.ocrMu.Unlock()
+
+	if p.ocrWorker != nil && p.ocrWorker.py != py {
+		p.ocrWorker.stop()
+		p.ocrWorker = nil
+	}
+	if p.ocrWorker == nil {
+		dctx, cancel := context.WithCancel(p.ctx)
+		cmd := exec.CommandContext(dctx, py, script, "--daemon")
+		cmd.Stderr = io.Discard
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			_ = stdin.Close()
+			cancel()
+			return nil, err
+		}
+		if err := cmd.Start(); err != nil {
+			_ = stdin.Close()
+			cancel()
+			return nil, err
+		}
+		reader := bufio.NewReaderSize(stdoutPipe, 4096)
+		readyCh := make(chan error, 1)
+		go func() {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				readyCh <- err
+				return
+			}
+			var r struct{ Ready bool }
+			if json.Unmarshal(line, &r) != nil || !r.Ready {
+				readyCh <- errors.New("ocr daemon failed to initialize")
+				return
+			}
+			readyCh <- nil
+		}()
+		select {
+		case err := <-readyCh:
+			if err != nil {
+				_ = stdin.Close()
+				cancel()
+				_ = cmd.Wait()
+				return nil, err
+			}
+		case <-ctx.Done():
+			_ = stdin.Close()
+			cancel()
+			_ = cmd.Wait()
+			return nil, ctx.Err()
+		}
+		d := &ocrDaemon{py: py, cmd: cmd, stdin: stdin, stdout: reader, cancel: cancel}
+		d.timer = time.AfterFunc(ocrIdleTimeout, func() {
+			p.ocrMu.Lock()
+			if p.ocrWorker == d {
+				p.ocrWorker = nil
+				p.ocrMu.Unlock()
+				d.stop()
+				return
+			}
+			p.ocrMu.Unlock()
+		})
+		p.ocrWorker = d
+	}
+
+	d := p.ocrWorker
+	if d.timer != nil {
+		d.timer.Reset(ocrIdleTimeout)
+	}
+	if _, err := io.WriteString(d.stdin, encoded+"\n"); err != nil {
+		p.ocrWorker = nil
+		d.stop()
+		return nil, err
+	}
+	type readResult struct {
+		line []byte
+		err  error
+	}
+	ch := make(chan readResult, 1)
+	go func() {
+		line, err := d.stdout.ReadBytes('\n')
+		if len(line) > maxOCROutput {
+			err = errors.New("OCR output limit exceeded")
+		}
+		ch <- readResult{line: line, err: err}
+	}()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			p.ocrWorker = nil
+			d.stop()
+			return nil, res.err
+		}
+		return res.line, nil
+	case <-ctx.Done():
+		p.ocrWorker = nil
+		d.stop()
+		return nil, ctx.Err()
+	}
+}
+
+func (p *Plugin) localOCR(ctx context.Context, img []byte) (string, error) {
+	customPy := os.Getenv("QDSG_PYTHON")
+	py := customPy
+	if py == "" {
+		py = filepath.Join(p.dir, ".venv", "bin", "python")
+		if _, e := os.Stat(py); e != nil {
+			py = "python3"
+		}
+	}
+	script, err := p.ensureOCRScript()
+	if err != nil {
+		return "", err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, py, script)
-	cmd.Stdin = strings.NewReader(base64.StdEncoding.EncodeToString(img))
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = io.Discard
-	e := cmd.Run()
+	encoded := base64.StdEncoding.EncodeToString(img)
+
+	var rawOut []byte
+	var runErr error
+	// 默认 Python 环境走常驻 --daemon 进程复用 ONNX 模型，显著降低冷启动延迟与内存峰值；
+	// 指定自定义 QDSG_PYTHON（如外部包装脚本或测试替身）时回退单次执行保持协议兼容。
+	if customPy == "" {
+		rawOut, runErr = p.localOCRDaemon(ctx, py, script, encoded)
+	}
+	if len(rawOut) == 0 {
+		cmd := exec.CommandContext(ctx, py, script)
+		cmd.Stdin = strings.NewReader(encoded)
+		out := &boundedBuffer{limit: maxOCROutput}
+		cmd.Stdout = out
+		cmd.Stderr = io.Discard
+		runErr = cmd.Run()
+		rawOut = out.buf.Bytes()
+	}
 	var r struct {
 		Success bool
 		Result  string
 		Error   string
 	}
-	if json.Unmarshal(out.Bytes(), &r) != nil {
-		return "", fmt.Errorf("OCR 无可用输出 (%v)，请设置 QDSG_PYTHON 或在插件 .venv 安装 ddddocr opencv-python-headless numpy", e)
+	if json.Unmarshal(rawOut, &r) != nil {
+		return "", fmt.Errorf("OCR 无可用输出 (%v)，请设置 QDSG_PYTHON 或在插件 .venv 安装 ddddocr opencv-python-headless numpy", runErr)
 	}
 	if !r.Success {
 		return "", fmt.Errorf("OCR: %s；请在插件专用 Python 环境安装 ddddocr opencv-python-headless numpy", r.Error)

@@ -16,7 +16,6 @@ package trace
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"html"
 	"path/filepath"
@@ -141,10 +140,7 @@ func (p *Plugin) Handle(ctx context.Context, req api.Request) api.Response {
 }
 
 func (p *Plugin) handleCommand(ctx context.Context, req api.Request) api.Response {
-	var ev api.Event
-	if len(req.Event) > 0 {
-		_ = json.Unmarshal(req.Event, &ev)
-	}
+	ev, _ := req.DecodeEvent()
 	args := req.Args
 	if len(args) == 0 {
 		if ev.ReplyToID > 0 {
@@ -220,15 +216,55 @@ func (p *Plugin) handleCommand(ctx context.Context, req api.Request) api.Respons
 	}
 }
 
+// EventFilter snapshots tracked users and keywords so unrelated group traffic
+// is rejected at ingress before entering trace's event queue.
+func (p *Plugin) EventFilter() func(api.Event) bool {
+	p.mu.Lock()
+	users := make(map[int64]struct{}, len(p.db.Users))
+	for k := range p.db.Users {
+		if id, err := strconv.ParseInt(k, 10, 64); err == nil {
+			users[id] = struct{}{}
+		}
+	}
+	keywords := make([]string, 0, len(p.db.Keywords))
+	for kw := range p.db.Keywords {
+		if kw != "" {
+			keywords = append(keywords, kw)
+		}
+	}
+	p.mu.Unlock()
+	if len(users) == 0 && len(keywords) == 0 {
+		return func(api.Event) bool { return false }
+	}
+	return func(ev api.Event) bool {
+		if ev.Out || ev.SenderID == 0 || ev.ChatID == "" || ev.MessageID <= 0 {
+			return false
+		}
+		if ev.SelfID != "" && strconv.FormatInt(ev.SenderID, 10) == ev.SelfID {
+			return false
+		}
+		if _, ok := users[ev.SenderID]; ok {
+			return true
+		}
+		if ev.Text != "" {
+			for _, kw := range keywords {
+				if strings.Contains(ev.Text, kw) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
 // handleEvent reacts to incoming messages from tracked users or containing
 // tracked keywords. Own messages are never delivered here (no "outgoing"
 // event subscription).
 func (p *Plugin) handleEvent(ctx context.Context, req api.Request) {
-	var ev api.Event
-	if len(req.Event) == 0 {
+	ev, err := req.DecodeEvent()
+	if err != nil {
 		return
 	}
-	_ = json.Unmarshal(req.Event, &ev)
 	if ev.Out || ev.SenderID == 0 || ev.ChatID == "" || ev.MessageID <= 0 {
 		return
 	}

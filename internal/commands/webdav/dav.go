@@ -98,7 +98,7 @@ func (d *davClient) requestReader(ctx context.Context, method, relative string, 
 	return response{res.StatusCode, res.Header, body}, nil
 }
 func hasCollection(raw []byte) bool {
-	dec := xml.NewDecoder(strings.NewReader(string(raw)))
+	dec := xml.NewDecoder(bytes.NewReader(raw))
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -156,6 +156,22 @@ func (d *davClient) upload(ctx context.Context, file, destination string, bytes 
 		return fmt.Errorf("上传失败：HTTP %d（未完成文件以 .partial- 标识）", put.status)
 	}
 	return d.finish(ctx, temporary, destination, bytes)
+}
+
+func (d *davClient) uploadBytes(ctx context.Context, data []byte, destination string) error {
+	size := int64(len(data))
+	temporary := destination + ".partial-" + uuid.NewString()
+	put, err := d.requestReader(ctx, "PUT", temporary, map[string]string{"Content-Type": "application/octet-stream", "If-None-Match": "*"}, bytes.NewReader(data), size)
+	if err != nil {
+		return err
+	}
+	if put.status == http.StatusRequestEntityTooLarge {
+		return fmt.Errorf("WebDAV 服务端或中间代理拒绝了上传大小（HTTP 413，%.1f MiB）。请检查上传限制；CloudDrive 可配置 HTTP 分片模式，.dav config limit 0 无法解除服务端限制。远端可能留有 .partial- 文件", float64(size)/(1<<20))
+	}
+	if put.status != 200 && put.status != 201 && put.status != 204 {
+		return fmt.Errorf("上传失败：HTTP %d（未完成文件以 .partial- 标识）", put.status)
+	}
+	return d.finish(ctx, temporary, destination, size)
 }
 
 func (d *davClient) verify(ctx context.Context, path string, bytes int64) error {

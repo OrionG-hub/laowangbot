@@ -33,6 +33,55 @@ type dcConnection struct {
 	closer io.Closer
 }
 
+type dcDialCall struct {
+	done chan struct{}
+	api  *tg.Client
+	err  error
+}
+
+func (c *Client) cachedMediaDC(dcID int) *tg.Client {
+	if dcID == 0 || c.tg == nil {
+		return nil
+	}
+	c.dcMu.Lock()
+	defer c.dcMu.Unlock()
+	if c.dcClosed {
+		return nil
+	}
+	if held, ok := c.dcConns[dcID]; ok {
+		return held.api
+	}
+	return nil
+}
+
+func (c *Client) evictMediaDC(dcID int, failed *tg.Client) {
+	if dcID == 0 || failed == nil {
+		return
+	}
+	c.dcMu.Lock()
+	held, ok := c.dcConns[dcID]
+	if ok && held.api == failed {
+		delete(c.dcConns, dcID)
+	} else {
+		held = nil
+	}
+	c.dcMu.Unlock()
+	if held != nil {
+		_ = held.closer.Close()
+	}
+}
+
+func shouldEvictMediaDC(err error) bool {
+	if err == nil || errors.Is(err, ErrTooLarge) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if rpcErr, ok := tgerr.As(err); ok {
+		return rpcErr.IsOneOf("AUTH_KEY_UNREGISTERED", "SESSION_REVOKED", "AUTH_KEY_INVALID", "USER_DEACTIVATED")
+	}
+	// 非 RPC 错误（断连、EOF、传输超时等）可能是缓存的 DC 连接已失效。
+	return true
+}
+
 // mediaDC 返回通往另一个数据中心的连接：第一次用时打开，之后一直留着。
 //
 // 这里要的是普通连接，不是 media-only 连接。媒体 DC 有自己单独的地址
@@ -45,42 +94,77 @@ type dcConnection struct {
 // 头像在另一个，每次下载都要付出这个代价。多留一个空闲的 socket，比反复
 // 握手便宜得多。
 func (c *Client) mediaDC(ctx context.Context, dcID int) (*tg.Client, error) {
+	if c.tg == nil {
+		return nil, fmt.Errorf("connect to DC %d: underlying client unavailable", dcID)
+	}
 	c.dcMu.Lock()
+	if c.dcClosed {
+		c.dcMu.Unlock()
+		return nil, context.Canceled
+	}
 	if held, ok := c.dcConns[dcID]; ok {
 		c.dcMu.Unlock()
 		return held.api, nil
 	}
+	if call, ok := c.dcDialing[dcID]; ok {
+		c.dcMu.Unlock()
+		select {
+		case <-call.done:
+			return call.api, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if c.dcDialing == nil {
+		c.dcDialing = map[int]*dcDialCall{}
+	}
+	call := &dcDialCall{done: make(chan struct{})}
+	c.dcDialing[dcID] = call
 	c.dcMu.Unlock()
 
 	dial, cancel := context.WithTimeout(ctx, dcConnectTimeout)
-	defer cancel()
 	invoker, err := c.tg.DC(dial, dcID, 1)
+	cancel()
+
+	var api *tg.Client
 	if err != nil {
-		return nil, fmt.Errorf("connect to DC %d: %w", dcID, err)
+		err = fmt.Errorf("connect to DC %d: %w", dcID, err)
+	} else {
+		retried := Retrier{Logger: c.logger, MaxWait: 60 * time.Second, Attempts: 5}.Handle(invoker)
+		api = tg.NewClient(retried)
 	}
-	api := tg.NewClient(invoker)
 
 	c.dcMu.Lock()
-	if held, ok := c.dcConns[dcID]; ok {
-		c.dcMu.Unlock()
-		_ = invoker.Close()
-		return held.api, nil
+	delete(c.dcDialing, dcID)
+	if err == nil {
+		if c.dcClosed {
+			c.dcMu.Unlock()
+			_ = invoker.Close()
+			call.err = context.Canceled
+			close(call.done)
+			return nil, context.Canceled
+		}
+		if c.dcConns == nil {
+			c.dcConns = map[int]*dcConnection{}
+		}
+		c.dcConns[dcID] = &dcConnection{api: api, closer: invoker}
 	}
-	if c.dcConns == nil {
-		c.dcConns = map[int]*dcConnection{}
-	}
-	c.dcConns[dcID] = &dcConnection{api: api, closer: invoker}
 	c.dcMu.Unlock()
-	return api, nil
+
+	call.api, call.err = api, err
+	close(call.done)
+	return api, err
 }
 
 // CloseDataCentres 释放所有额外的数据中心连接。
 func (c *Client) CloseDataCentres() {
 	c.dcMu.Lock()
-	defer c.dcMu.Unlock()
-	for dcID, held := range c.dcConns {
+	c.dcClosed = true
+	conns := c.dcConns
+	c.dcConns = nil
+	c.dcMu.Unlock()
+	for _, held := range conns {
 		_ = held.closer.Close()
-		delete(c.dcConns, dcID)
 	}
 }
 
@@ -105,6 +189,18 @@ func (w *limitedWriter) Write(p []byte) (int, error) {
 // FILE_MIGRATE_N 会指明该改去问哪个数据中心。以前一上来就去开那条连接，
 // 每个头像都要为此付出代价；连接建不起来时，整条命令会一直卡到超时。
 func (c *Client) DownloadFile(ctx context.Context, location tg.InputFileLocationClass, dcID int, limit int64) ([]byte, error) {
+	// 已知目标 DC 已有复用连接时直接请求，省掉一次主 DC 的 FILE_MIGRATE 往返。
+	if hot := c.cachedMediaDC(dcID); hot != nil {
+		data, err := download(ctx, hot, location, limit)
+		if err == nil {
+			return data, nil
+		}
+		if shouldEvictMediaDC(err) {
+			c.evictMediaDC(dcID, hot)
+		} else if _, isMigrate := tgerr.AsType(err, "FILE_MIGRATE"); !isMigrate {
+			return nil, err
+		}
+	}
 	data, err := download(ctx, c.api, location, limit)
 	if err == nil {
 		return data, nil
@@ -124,7 +220,11 @@ func (c *Client) DownloadFile(ctx context.Context, location tg.InputFileLocation
 	if dcErr != nil {
 		return nil, dcErr
 	}
-	return download(ctx, api, location, limit)
+	data, err = download(ctx, api, location, limit)
+	if err != nil && shouldEvictMediaDC(err) {
+		c.evictMediaDC(target, api)
+	}
+	return data, err
 }
 
 // download 通过给定的客户端，流式下载一个文件位置。
@@ -340,6 +440,20 @@ func SourceOf(message *tg.Message) (*MediaSource, bool) {
 // DownloadFile 会把整个文件放在内存里，对头像合适，对 2 GB 的视频就不行。
 // 这里边下边写，每次四个分片，遇到 FILE_MIGRATE 也照样转过去。
 func (c *Client) DownloadTo(ctx context.Context, source *MediaSource, file *os.File) error {
+	if hot := c.cachedMediaDC(source.DCID); hot != nil {
+		err := parallel(ctx, hot, source.Location, file)
+		if err == nil {
+			return nil
+		}
+		if shouldEvictMediaDC(err) {
+			c.evictMediaDC(source.DCID, hot)
+		} else if _, isMigrate := tgerr.AsType(err, "FILE_MIGRATE"); !isMigrate {
+			return err
+		}
+		if err := file.Truncate(0); err != nil {
+			return err
+		}
+	}
 	err := parallel(ctx, c.api, source.Location, file)
 	if err == nil {
 		return nil
@@ -364,7 +478,11 @@ func (c *Client) DownloadTo(ctx context.Context, source *MediaSource, file *os.F
 	if err := file.Truncate(0); err != nil {
 		return err
 	}
-	return parallel(ctx, api, source.Location, file)
+	err = parallel(ctx, api, source.Location, file)
+	if err != nil && shouldEvictMediaDC(err) {
+		c.evictMediaDC(target, api)
+	}
+	return err
 }
 
 func parallel(ctx context.Context, api *tg.Client, location tg.InputFileLocationClass, file *os.File) error {

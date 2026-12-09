@@ -15,7 +15,6 @@ package musicbot
 
 import (
 	"context"
-	"encoding/json"
 	"html"
 	"strings"
 	"sync"
@@ -60,10 +59,7 @@ func (p *Plugin) Handle(ctx context.Context, req api.Request) api.Response {
 	if req.Type != "command" {
 		return api.Response{Version: 1}
 	}
-	var ev api.Event
-	if len(req.Event) > 0 {
-		_ = json.Unmarshal(req.Event, &ev)
-	}
+	ev, _ := req.DecodeEvent()
 	action, keyword, display := parseCommand(req.Command, req.Args)
 	if !validActions[action] || strings.TrimSpace(keyword) == "" {
 		return api.Response{Version: 1, HTML: true, Text: helpHTML()}
@@ -162,10 +158,11 @@ func (p *Plugin) searchAndSend(ctx context.Context, ev api.Event, action, keywor
 		}
 	}
 
-	// Wait for the bot's reply carrying result buttons.
+	// Wait for the bot's reply carrying result buttons with stepped backoff.
 	var reply *api.Message
-	for i := 0; i < 15; i++ {
-		if !sleepCtx(ctx, 700*time.Millisecond) {
+	replyDeadline := time.Now().Add(11 * time.Second)
+	for poll := 500 * time.Millisecond; !time.Now().After(replyDeadline); poll = min(poll*3/2, 1500*time.Millisecond) {
+		if !sleepCtx(ctx, poll) {
 			return
 		}
 		for _, m := range p.botHistory(ctx, botName, 5) {
@@ -194,10 +191,11 @@ func (p *Plugin) searchAndSend(ctx context.Context, ev api.Event, action, keywor
 		_, _ = p.host.Call(ctx, api.Call{Method: "send", Target: botName, Text: "1"})
 	}
 
-	// Wait for the audio file message.
+	// Wait for the audio file message with stepped backoff.
 	var media *api.Message
-	for i := 0; i < 20; i++ {
-		if !sleepCtx(ctx, 700*time.Millisecond) {
+	mediaDeadline := time.Now().Add(15 * time.Second)
+	for poll := 500 * time.Millisecond; !time.Now().After(mediaDeadline); poll = min(poll*3/2, 1500*time.Millisecond) {
+		if !sleepCtx(ctx, poll) {
 			return
 		}
 		for _, m := range p.botHistory(ctx, botName, 6) {
