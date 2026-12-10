@@ -108,8 +108,12 @@ func Envelope(message *tg.Message, selfID int64, edited bool, peers *PeerCache) 
 	if chatID == "" {
 		return nil, false
 	}
+	text := message.Message
+	if text == "" {
+		text = RichMessageText(message)
+	}
 	result := &Message{
-		ID: message.ID, Peer: message.PeerID, ChatID: chatID, Text: message.Message,
+		ID: message.ID, Peer: message.PeerID, ChatID: chatID, Text: text,
 		Out: message.Out, Post: message.Post, Raw: message,
 	}
 	switch peer := message.PeerID.(type) {

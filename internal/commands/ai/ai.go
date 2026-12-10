@@ -546,22 +546,88 @@ func isSpace(r rune) bool {
 	return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\u00a0' || r == '\u3000'
 }
 
-// composeQuestion 组合发给模型的文字：回复的消息作为上下文放在前面，自己输入的
-// 作为问题；两者相同（只回复没输入）时不重复带上下文。与 MiBox 的格式一致。
-func composeQuestion(own, replied string) (question, userText string) {
-	replied = strings.TrimSpace(replied)
+const maxReplyContextHops = 5
+
+var (
+	aiPageContLine   = regexp.MustCompile(`^📋 续 \(\d+/\d+\):$`)
+	aiPoweredByLine  = regexp.MustCompile(`^🍀Powered by .+$`)
+	aiMaxContextRune = 80000
+)
+
+// cleanAIContextText 剥离 .ai 回答消息里的展示模板噪声（Q:/A: 包装、展开全文、续页头、模型署名），
+// 保留实际问答语义；普通消息原样返回。
+func cleanAIContextText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	isAIAnswer := strings.HasPrefix(trimmed, "Q:\n") ||
+		strings.Contains(trimmed, "\nA:\n") ||
+		strings.Contains(trimmed, "🍀Powered by ")
+	if !isAIAnswer {
+		return trimmed
+	}
+	lines := strings.Split(trimmed, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		s := strings.TrimSpace(line)
+		switch {
+		case s == "展开全文":
+			continue
+		case aiPageContLine.MatchString(s):
+			continue
+		case aiPoweredByLine.MatchString(s):
+			continue
+		case s == "Q:":
+			kept = append(kept, "问:")
+		case s == "A:":
+			kept = append(kept, "答:")
+		default:
+			kept = append(kept, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+// composeQuestion 组合发给模型的文字：支持单条回复或多轮回复链作为上下文，
+// 自己输入的作为当前问题；两者相同（只回复没输入）时不重复带上下文。
+func composeQuestion(own string, chain []string) (question, userText string) {
 	question = strings.TrimSpace(own)
-	if question == "" {
-		question = replied
+	var cleaned []string
+	for _, item := range chain {
+		if s := cleanAIContextText(item); s != "" {
+			cleaned = append(cleaned, s)
+		}
 	}
-	context := replied
-	if question != "" && question == context {
-		context = ""
+	if question == "" && len(cleaned) > 0 {
+		question = cleaned[len(cleaned)-1]
+		cleaned = cleaned[:len(cleaned)-1]
 	}
-	if context == "" {
+	if len(cleaned) == 0 {
 		return question, question
 	}
-	return question, "上下文:\n" + context + "\n\n问题:\n" + question
+	if len(cleaned) == 1 && cleaned[0] == question {
+		return question, question
+	}
+	if len(cleaned) == 1 {
+		return question, "上下文:\n" + cleaned[0] + "\n\n问题:\n" + question
+	}
+	// 多轮回复链按时间顺序（最旧 -> 最近）组织；过长时从最旧的轮次开始裁剪。
+	for len(cleaned) > 1 {
+		var b strings.Builder
+		b.WriteString("对话上下文:\n")
+		for i, turn := range cleaned {
+			fmt.Fprintf(&b, "[%d]\n%s\n\n", i+1, turn)
+		}
+		b.WriteString("当前问题:\n")
+		b.WriteString(question)
+		candidate := b.String()
+		if len([]rune(candidate)) <= aiMaxContextRune {
+			return question, candidate
+		}
+		cleaned = cleaned[1:]
+	}
+	return question, "上下文:\n" + cleaned[0] + "\n\n问题:\n" + question
 }
 
 func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool) error {
@@ -579,11 +645,42 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 		inv.Log.Warn("ai.reply_unavailable", "error", err.Error())
 		reply = nil
 	}
-	replied := ""
+
+	// 沿 reply_to 链向上回溯多轮（如：原图 -> 上一轮 AI 回答 -> 本轮追问），
+	// 让追问能继承更早的对话上下文与原始图片。
+	var chainMsgs []*bot.Message
+	var chainTexts []string
 	if reply != nil {
-		replied = reply.Text
+		chainMsgs = append(chainMsgs, reply)
+		directText := reply.Text
+		if q := strings.TrimSpace(inv.Message.QuoteText); q != "" {
+			directText = q
+		}
+		chainTexts = append(chainTexts, directText)
+
+		seen := map[int]struct{}{inv.Message.ID: {}, reply.ID: {}}
+		cur := reply
+		for hop := 1; hop < maxReplyContextHops && cur.ReplyToID != 0; hop++ {
+			if cur.ReplyToPeer != nil && bot.PeerID(cur.ReplyToPeer) != cur.ChatID {
+				break
+			}
+			if _, dup := seen[cur.ReplyToID]; dup {
+				break
+			}
+			prev, prevErr := inv.Client.GetReply(ctx, cur)
+			if prevErr != nil || prev == nil {
+				break
+			}
+			seen[prev.ID] = struct{}{}
+			chainMsgs = append(chainMsgs, prev)
+			chainTexts = append(chainTexts, prev.Text)
+			cur = prev
+		}
+		// 反转为从最旧到最近，符合自然阅读顺序。
+		slices.Reverse(chainTexts)
 	}
-	question, userText := composeQuestion(own, replied)
+
+	question, userText := composeQuestion(own, chainTexts)
 	fromReply, err := collectImages(ctx, inv.Client, reply)
 	if err != nil {
 		return err
@@ -592,7 +689,19 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 	if err != nil {
 		return err
 	}
-	images := mergeImages(fromReply, fromOwn)
+	imageSets := []imageSet{fromReply, fromOwn}
+	totalImages := len(fromReply.images) + len(fromOwn.images)
+	for i := 1; i < len(chainMsgs) && totalImages < aiMaxImages; i++ {
+		anc, ancErr := collectImages(ctx, inv.Client, chainMsgs[i])
+		if ancErr != nil {
+			continue
+		}
+		if len(anc.images) > 0 || anc.dropped {
+			imageSets = append(imageSets, anc)
+			totalImages += len(anc.images)
+		}
+	}
+	images := mergeImages(imageSets...)
 	if question == "" && len(images.images) == 0 {
 		if search {
 			return kit.Fail("请输入搜索问题或回复一条文字消息")
