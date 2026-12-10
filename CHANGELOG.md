@@ -1,6 +1,10 @@
 # 变更记录
 
-版本规则：本次主程序升级到 1.1.14。
+版本规则：本次主程序升级到 1.1.15。
+
+## 1.1.15
+
+- 将 `qdsg` 与 `checkapi/migrate` 的 Gemini 初始默认模型统一改为 `gemini-flash-lite-latest`，并支持通过环境变量（`QDSG_GEMINI_MODEL` / `LAOWANGBOT_GEMINI_MODEL`）及迁移条目 `model` 字段配置覆盖。
 
 ## 1.1.14
 

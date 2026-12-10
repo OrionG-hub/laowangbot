@@ -104,12 +104,23 @@ type Plugin struct {
 	ResultWait time.Duration
 }
 
+const defaultGeminiModelName = "gemini-flash-lite-latest"
+
+func defaultGeminiModel() string {
+	for _, key := range []string{"QDSG_GEMINI_MODEL", "LAOWANGBOT_GEMINI_MODEL"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return defaultGeminiModelName
+}
+
 var parser = cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
 func New(ctx context.Context, h api.Host, dir string) (*Plugin, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	p := &Plugin{host: h, dir: dir, ctx: ctx, cancel: cancel, queue: make(chan job, 64), wake: make(chan struct{}, 1), pending: map[string]job{}, jobs: map[string]job{}, running: map[string]bool{}, next: map[string]time.Time{}, HTTP: &http.Client{Timeout: 60 * time.Second}, Poll: 300 * time.Millisecond, ResultWait: 12 * time.Second}
-	p.db = DB{Seq: "0", Notify: Notify{true, "me"}, AI: AIConfig{OpenAIBase: "https://api.openai.com", OpenAIModel: "gpt-4o", GeminiBase: "https://generativelanguage.googleapis.com", GeminiModel: "gemini-2.0-flash", Default: "openai", Prompt: "请识别内容，只返回正确答案或一个匹配的按钮文本。"}}
+	p.db = DB{Seq: "0", Notify: Notify{true, "me"}, AI: AIConfig{OpenAIBase: "https://api.openai.com", OpenAIModel: "gpt-4o", GeminiBase: "https://generativelanguage.googleapis.com", GeminiModel: defaultGeminiModel(), Default: "openai", Prompt: "请识别内容，只返回正确答案或一个匹配的按钮文本。"}}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		cancel()
 		return nil, err

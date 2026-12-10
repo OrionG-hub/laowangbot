@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -37,10 +38,19 @@ type legacyDefault struct{ url, kind, model string }
 // 不存地址（比如 sk-ant- 开头的就是 Anthropic），MiBox v2 迁移时要求有地址，把这些 Key 都丢了。
 // 地址和模型取自 v1 自己探测时用的那些。不在表里的（cohere、replicate、azure 这类
 // 不是 OpenAI 兼容接口、或者没有固定地址的）没存地址就没法迁。
+const defaultGeminiModelName = "gemini-flash-lite-latest"
+
+func defaultGeminiModel() string {
+	if v := strings.TrimSpace(os.Getenv("LAOWANGBOT_GEMINI_MODEL")); v != "" {
+		return v
+	}
+	return defaultGeminiModelName
+}
+
 var legacyProviders = map[string]legacyDefault{
 	"openai":     {"https://api.openai.com/v1", "openai", "gpt-4o-mini"},
 	"anthropic":  {"https://api.anthropic.com", "anthropic", "claude-3-5-haiku-20241022"},
-	"gemini":     {"https://generativelanguage.googleapis.com/v1beta", "gemini", "gemini-2.5-flash"},
+	"gemini":     {"https://generativelanguage.googleapis.com/v1beta", "gemini", defaultGeminiModelName},
 	"deepseek":   {"https://api.deepseek.com", "openai-compatible", "deepseek-chat"},
 	"openrouter": {"https://openrouter.ai/api/v1", "openai-compatible", "openai/gpt-4o-mini"},
 	"groq":       {"https://api.groq.com/openai/v1", "openai-compatible", "gpt-4o-mini"},
@@ -101,11 +111,15 @@ func parseEntry(raw json.RawMessage) (legacyEntry, bool) {
 		base = parsed.Scheme + "://" + parsed.Host + "/v1beta"
 	}
 	model := "gpt-4o-mini"
+	customModel, _ := item["model"].(string)
+	customModel = strings.TrimSpace(customModel)
 	switch {
+	case customModel != "":
+		model = customModel
 	case kind == "anthropic":
 		model = legacyProviders["anthropic"].model
 	case kind == "gemini":
-		model = legacyProviders["gemini"].model
+		model = defaultGeminiModel()
 	case isKnown:
 		model = known.model
 	case strings.Contains(strings.ToLower(parsed.Hostname()), "deepseek"):
