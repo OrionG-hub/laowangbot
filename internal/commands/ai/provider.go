@@ -246,8 +246,18 @@ func buildChatRequest(cfg aiConfig, sel aiSelection, text, systemPrompt string, 
 		if system != "" {
 			body["systemInstruction"] = map[string]any{"role": "system", "parts": []any{map[string]any{"text": system}}}
 		}
+		generationConfig := map[string]any{}
 		if options.maxOutputTokens > 0 {
-			body["generationConfig"] = map[string]any{"maxOutputTokens": options.maxOutputTokens}
+			generationConfig["maxOutputTokens"] = options.maxOutputTokens
+		}
+		switch reasoning := strings.ToLower(strings.TrimSpace(sel.Reasoning)); reasoning {
+		case "none":
+			generationConfig["thinkingConfig"] = map[string]any{"thinkingBudget": 0}
+		case "minimal", "low", "medium", "high", "xhigh":
+			generationConfig["thinkingConfig"] = map[string]any{"thinkingLevel": strings.ToUpper(reasoning)}
+		}
+		if len(generationConfig) > 0 {
+			body["generationConfig"] = generationConfig
 		}
 	case formatAnthropic:
 		content := []any{}

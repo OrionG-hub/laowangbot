@@ -1,6 +1,10 @@
 # 变更记录
 
-版本规则：本次主程序升级到 1.1.15。
+版本规则：本次主程序升级到 1.1.16。
+
+## 1.1.16
+
+- `.ai` 的 Gemini 请求（`formatGemini`）补齐 `generationConfig.thinkingConfig` 透传，支持将 `reasoning` 等级（`minimal`/`low`/`medium`/`high`/`xhigh` 与 `none`）映射为 `thinkingLevel` / `thinkingBudget: 0`。
 
 ## 1.1.15
 
