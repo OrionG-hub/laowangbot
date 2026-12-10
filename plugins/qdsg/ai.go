@@ -60,6 +60,7 @@ func safeHTTPError(e error) string {
 	}
 	return e.Error()
 }
+
 const (
 	maxOCROutput   = 64 << 10
 	ocrIdleTimeout = 2 * time.Minute

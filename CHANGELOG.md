@@ -1,6 +1,10 @@
 # 变更记录
 
-版本规则：本次主程序升级到 1.1.13。
+版本规则：本次主程序升级到 1.1.14。
+
+## 1.1.14
+
+- 使用 `gofmt` 修复 `internal/tgstate/state.go`、`pkg/pluginapi/types.go`、`plugins/qdsg/ai.go` 与 `plugins/qdsg/execute.go` 的代码格式以通过 CI 检查。
 
 ## 1.1.13
 

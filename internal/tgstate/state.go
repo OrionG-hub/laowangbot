@@ -51,20 +51,20 @@ const (
 // State 基于两个独立 JSON 文件（高频游标 + 低频 access hash）实现
 // updates.StateStorage、updates.ChannelAccessHasher 和 updates.UserAccessHasher。
 type State struct {
-	path           string
-	hashPath       string
-	mu             sync.RWMutex
-	cursorFlushMu  sync.Mutex
-	hashFlushMu    sync.Mutex
-	cursor         cursorDocument
-	hashes         hashDocument
-	cursorDirty    bool
-	hashDirty      bool
-	cursorSched    bool
-	hashSched      bool
-	closed         bool
-	cursorTimer    *time.Timer
-	hashTimer      *time.Timer
+	path          string
+	hashPath      string
+	mu            sync.RWMutex
+	cursorFlushMu sync.Mutex
+	hashFlushMu   sync.Mutex
+	cursor        cursorDocument
+	hashes        hashDocument
+	cursorDirty   bool
+	hashDirty     bool
+	cursorSched   bool
+	hashSched     bool
+	closed        bool
+	cursorTimer   *time.Timer
+	hashTimer     *time.Timer
 }
 
 // Open 加载文件；文件不存在就从空状态开始。

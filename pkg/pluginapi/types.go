@@ -87,6 +87,7 @@ func (r Request) DecodeEvent() (Event, error) {
 	err := json.Unmarshal(r.Event, &e)
 	return e, err
 }
+
 type Outgoing struct {
 	ChatID string `json:"chat_id"`
 	Text   string `json:"text"`

@@ -15,9 +15,9 @@ import (
 )
 
 var (
-	successRE     = regexp.MustCompile("(?i)签到成功|今日已经签到|已经签到|已签到|\\bsuccess(?:ful(?:ly)?)?\\b|获得了?\\s*[0-9]+\\s*积分")
-	failureRE     = regexp.MustCompile("(?i)\\bunsuccessful(?:ly)?\\b|\\bnot\\s+(?:a\\s+)?success(?:ful(?:ly)?)?\\b|未签到成功|签到未成功|签到不成功|签到失败|验证失败|回答错误|选择错误|已过期|验证超时|不正确|重新生成")
-	arithREs      = []*regexp.Regexp{
+	successRE = regexp.MustCompile("(?i)签到成功|今日已经签到|已经签到|已签到|\\bsuccess(?:ful(?:ly)?)?\\b|获得了?\\s*[0-9]+\\s*积分")
+	failureRE = regexp.MustCompile("(?i)\\bunsuccessful(?:ly)?\\b|\\bnot\\s+(?:a\\s+)?success(?:ful(?:ly)?)?\\b|未签到成功|签到未成功|签到不成功|签到失败|验证失败|回答错误|选择错误|已过期|验证超时|不正确|重新生成")
+	arithREs  = []*regexp.Regexp{
 		regexp.MustCompile("(?:计算|算式|请算)[：:]?\\s*(-?[0-9]+)\\s*([+*/-])\\s*(-?[0-9]+)"),
 		regexp.MustCompile("(-?[0-9]+)\\s*([+*/-])\\s*(-?[0-9]+)\\s*(?:=|等于)"),
 	}
