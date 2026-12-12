@@ -16,5 +16,6 @@
     "webview_data"
   ],
   "protocol_version": 2,
+  "interval_seconds": 1,
   "package": "."
 }
