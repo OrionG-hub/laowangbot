@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	api "github.com/OrionG-hub/laowangbot/pkg/pluginapi"
+	"html"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,99 +14,80 @@ import (
 
 const Help = "PMCaptcha · 私聊验证（主命令 pmcaptcha；默认别名 pmc，可通过 alias 修改）\n默认关闭；开启后陌生私聊归档并静音，验证码需另行开启。"
 
+// HelpText renders ai-style compact help: one expandable blockquote,
+// one line per command. Section "" is the full page; a named section
+// shows only that group.
 func HelpText(prefix, section string) string {
-	sections := map[string]string{
-		"basic": `【启停与状态】
-.pmcaptcha on
-启用私聊验证。
-.pmcaptcha off
-停用并取消待验证，保留配置。
-.pmcaptcha status
-查看完整配置和统计。
-.pmcaptcha folders
-查看分组与自动规则。
-.pmcaptcha fixfolder
-清除通过分组的联系人／非联系人自动规则。`,
-		"captcha": `【验证码】
-.pmcaptcha captcha on
-开启验证码发送。
-.pmcaptcha captcha off
-关闭验证码发送。
-.pmcaptcha captcha math
-四则运算／幂。
-.pmcaptcha captcha text
-文字问答，自定义 keyword 后按关键词回答。
-.pmcaptcha captcha img_digit
-五位数字图片。
-.pmcaptcha captcha img_mixed
-五位混合图片；图片模式兼容一个字符编辑距离，不在文本暴露答案。`,
-		"set": `【规则设置】
-.pmcaptcha set time <秒>
-验证时限，0 不限。
-.pmcaptcha set tries <次数>
-尝试上限，0 不限。
-.pmcaptcha set keyword <文本>
-自定义答案；省略文本清除。
-.pmcaptcha set prompt <文本>
-自定义提示；支持 {question}/{keyword}，按纯文本显示。
-.pmcaptcha set fail block report
-失败动作示例；可选 block、delete、report、mute、archive、none，空格多选。delete 双方撤回；失败始终静音归档，不支持 kick/ban。
-.pmcaptcha set pass unmute unarchive wl
-通过动作示例；可选 unmute、unarchive、wl、add_folder、none，空格多选。
-.pmcaptcha set folder <ID>
-0 不启用、1 归档、>=2 自定义分组。
-.pmcaptcha set initiative on
-主动会话放行。
-.pmcaptcha set initiative off
-关闭主动会话放行。
-.pmcaptcha set initiative-failed on
-允许已失败联系人走主动会话规则。
-.pmcaptcha set initiative-failed off
-关闭该规则（默认）。
-.pmcaptcha set history <N>
-历史消息阈值，<=0 禁用。
-.pmcaptcha set groups <N>
-共同群阈值，-1 禁用，0 全部满足。
-.pmcaptcha set wl-words <词…>
-白词，空格分隔；none 清空。
-.pmcaptcha set bl-words <词…>
-黑词，空格分隔；none 清空。
-.pmcaptcha set premium allow
-Premium 放行；可将 allow 改为 ban、only 或 none。
-规则顺序：主动会话、历史、共同群、白词优先于黑词、Premium。待验证用户不因主动发消息通过。`,
-		"wl": `【白名单】
-.pmcaptcha wl
-查看白名单（别名 whitelist）。
-.pmcaptcha wl add <ID/@user>
-加入白名单，支持回复消息。
-.pmcaptcha wl del <ID/@user>
-删除白名单及通过记录，支持回复。
-.pmcaptcha wl pass <ID/@user>
-手动通过并加入白名单，支持回复。
-.pmcaptcha wl del all
-清空白名单。
-.pmcaptcha wl cleanbots
-清理白名单机器人。`,
-		"record": `【验证记录】
-.pmcaptcha record verified
-查看通过记录。
-.pmcaptcha record failed
-查看失败记录。
-.pmcaptcha record del verified <ID>
-删除指定通过记录；ID 可改为 all。
-.pmcaptcha record del failed <ID>
-删除指定失败记录；ID 可改为 all。
-列表不重复显示已在白名单／已通过的用户，记录不包含验证码答案。`,
+	p := html.EscapeString(prefix)
+	groups := []struct {
+		key, title string
+		lines      []string
+	}{
+		{"basic", "⚙️ 启停与状态", []string{
+			"pmc on|off</code> - 启用/停用私聊验证（停用取消待验证，保留配置）",
+			"pmc status</code> - 查看完整配置和统计",
+			"pmc folders</code> - 查看分组与自动规则",
+			"pmc fixfolder</code> - 清除通过分组的联系人/非联系人自动规则",
+		}},
+		{"captcha", "🔢 验证码", []string{
+			"pmc captcha on|off</code> - 开启/关闭验证码发送",
+			"pmc captcha math|text|img_digit|img_mixed</code> - 四则运算/文字问答/数字图片/混合图片",
+		}},
+		{"set", "🛠️ 规则设置", []string{
+			"pmc set time <秒></code> - 验证时限，0 不限",
+			"pmc set tries <次数></code> - 尝试上限，0 不限",
+			"pmc set keyword <文本></code> - 文字模式答案；省略文本清除",
+			"pmc set prompt <文本></code> - 自定义提示，支持 {question}/{keyword}",
+			"pmc set fail block report</code> - 失败动作多选：block/delete/report/mute/archive/none（delete 双方撤回；始终静音归档）",
+			"pmc set pass unmute unarchive wl</code> - 通过动作多选：unmute/unarchive/wl/add_folder/none",
+			"pmc set folder <ID></code> - 通过分组，0 不启用、1 归档、>=2 自定义",
+			"pmc set initiative on|off</code> - 主动会话放行",
+			"pmc set initiative-failed on|off</code> - 失败后主动发消息是否放行（默认关）",
+			"pmc set history <N></code> - 历史消息阈值，<=0 禁用",
+			"pmc set groups <N></code> - 共同群阈值，-1 禁用、0 全部满足",
+			"pmc set wl-words <词…></code> - 白词，空格分隔，none 清空",
+			"pmc set bl-words <词…></code> - 黑词，空格分隔，none 清空",
+			"pmc set premium allow|ban|only|none</code> - Premium 策略",
+		}},
+		{"ai", "🤖 AI 广告识别", []string{
+			"pmc ai</code> - 查看状态（验证通过后前 N 条文本消息过 AI，明显广告删消息并清零计数；白名单免查，AI 出错放行）",
+			"pmc ai set <接口地址> <Key> <模型></code> - OpenAI 兼容接口，地址填到 /v1 或裸域名均可",
+			"pmc ai on|off</code> - 开启/关闭（需先 set）",
+			"pmc ai count <N></code> - 检测前 N 条，默认 5",
+			"pmc ai threshold <0-1></code> - 拦截置信度阈值，默认 0.7",
+			"pmc ai action delete|fail</code> - 只删消息（默认）/删并按失败动作处理",
+			"pmc ai test <文本></code> - 试一次 AI 判定，验证接口配置",
+		}},
+		{"wl", "✅ 白名单", []string{
+			"pmc wl</code> - 查看白名单",
+			"pmc wl add <ID/@user></code> - 加入白名单，支持回复消息",
+			"pmc wl del <ID/@user></code> - 移出白名单及通过记录，支持回复",
+			"pmc wl pass <ID/@user></code> - 手动通过并加入白名单，支持回复",
+			"pmc wl del all</code> - 清空白名单",
+			"pmc wl cleanbots</code> - 清理白名单机器人",
+		}},
+		{"record", "📋 验证记录", []string{
+			"pmc record verified|failed</code> - 查看通过/失败记录",
+			"pmc record del verified|failed <ID|all></code> - 删除记录",
+		}},
 	}
-	if v, ok := sections[section]; ok {
-		return strings.ReplaceAll(v, ".pmcaptcha ", prefix+"pmcaptcha ")
+	var b strings.Builder
+	b.WriteString("<blockquote expandable><b>🛡️ 私聊验证 PMCaptcha</b>\n默认关闭；开启后陌生私聊归档并静音，验证码需另行开启。")
+	for _, g := range groups {
+		if section != "" && section != g.key {
+			continue
+		}
+		b.WriteString("\n\n<b>" + g.title + ":</b>")
+		for _, l := range g.lines {
+			cmd, desc, _ := strings.Cut(l, "</code> - ")
+			b.WriteString("\n• <code>" + p + html.EscapeString(cmd) + "</code> - " + html.EscapeString(desc))
+		}
 	}
-	parts := []string{Help, "点击等宽命令复制完整一行；尖括号参数使用前替换。"}
-	for _, key := range []string{"basic", "captcha", "set", "wl", "record"} {
-		parts = append(parts, sections[key])
+	b.WriteString("</blockquote>")
+	if section == "" || section == "ai" {
+		b.WriteString("\n\n<b>密钥配置：</b>涉及 API Key 的命令请在收藏夹中执行。")
 	}
-	parts = append(parts, "【分节帮助】\n.pmcaptcha h basic\n.pmcaptcha h captcha\n.pmcaptcha h set\n.pmcaptcha h wl\n.pmcaptcha h record")
-	return strings.ReplaceAll(strings.Join(parts, "\n\n"), ".pmcaptcha ", prefix+"pmcaptcha ")
+	return b.String()
 }
 func (p *Plugin) command(ctx context.Context, a []string, ev api.Event) (string, error) {
 	if len(a) == 0 {
@@ -123,7 +105,7 @@ func (p *Plugin) command(ctx context.Context, a []string, ev api.Event) (string,
 		return HelpText(".", arg(1)), nil
 	case "status":
 		c := p.config
-		return fmt.Sprintf("PMCaptcha 5.1.2 Merged (Go)\n\n基础：插件=%t，验证码=%t，模式=%s\n超时=%d 秒，最大次数=%d（0 不限）\n关键词=%s\n自定义提示=%s\n\n失败动作：归档、静音；附加=%s\n通过动作=%s，通过分组=%d\n\n自动规则（按顺序）：\n主动会话=%t，失败后主动放行=%t\n历史阈值=%d（<=0 禁用）\n共同群阈值=%d（-1 禁用、0 全部满足）\n白词=%s\n黑词=%s\nPremium=%s\n\n白名单=%d，通过记录=%d，失败记录=%d，待验证=%d", c.Enabled, c.Captcha, c.Mode, c.Timeout, c.Tries, c.Keyword, c.Prompt, strings.Join(c.Fail, "、"), strings.Join(c.Pass, "、"), c.Folder, c.Initiative, c.InitiativeFailed, c.History, c.Groups, strings.Join(c.WLWords, "、"), strings.Join(c.BLWords, "、"), c.Premium, len(p.data.Whitelist), len(p.data.Verified), len(p.data.Failed), len(p.states)), nil
+		return fmt.Sprintf("PMCaptcha 5.1.2 Merged (Go)\n\n基础：插件=%t，验证码=%t，模式=%s\n超时=%d 秒，最大次数=%d（0 不限）\n关键词=%s\n自定义提示=%s\n\n失败动作：归档、静音；附加=%s\n通过动作=%s，通过分组=%d\n\n自动规则（按顺序）：\n主动会话=%t，失败后主动放行=%t\n历史阈值=%d（<=0 禁用）\n共同群阈值=%d（-1 禁用、0 全部满足）\n白词=%s\n黑词=%s\nPremium=%s\n\nAI 广告识别=%t，接口=%s，模型=%s\n检测前 %d 条，阈值=%.2f，动作=%s，已拦截=%d\n\n白名单=%d，通过记录=%d，失败记录=%d，待验证=%d", c.Enabled, c.Captcha, c.Mode, c.Timeout, c.Tries, c.Keyword, c.Prompt, strings.Join(c.Fail, "、"), strings.Join(c.Pass, "、"), c.Folder, c.Initiative, c.InitiativeFailed, c.History, c.Groups, strings.Join(c.WLWords, "、"), strings.Join(c.BLWords, "、"), c.Premium, c.AIEnabled, c.AIEndpoint, c.AIModel, c.AICount, c.AIThreshold, c.AIAction, p.data.AIBlocked, len(p.data.Whitelist), len(p.data.Verified), len(p.data.Failed), len(p.states)), nil
 	case "on", "off":
 		c := p.config
 		c.Enabled = cmd == "on"
@@ -157,6 +139,8 @@ func (p *Plugin) command(ctx context.Context, a []string, ev api.Event) (string,
 		return "验证码配置已保存（已发送题目保留原答案）。", nil
 	case "set":
 		return p.set(ctx, a[1:])
+	case "ai":
+		return p.aiCommand(ctx, a[1:])
 	case "folders":
 		r, e := p.call(ctx, api.Call{Method: "folders"})
 		if e != nil {
@@ -457,4 +441,73 @@ func (p *Plugin) records(ctx context.Context, a []string) (string, error) {
 		rows = append(rows, fmt.Sprintf("%s (%d) @%s\n时间：%s\n原因：%s\n删除此记录：\n.pmcaptcha record del %s %d", r.Name, r.ID, r.Username, r.Time, r.Reason, kind, r.ID))
 	}
 	return map[string]string{"verified": "通过记录", "failed": "失败记录"}[kind] + "：\n" + strings.Join(rows, "\n\n"), nil
+}
+
+func (p *Plugin) aiCommand(ctx context.Context, a []string) (string, error) {
+	c := p.config
+	status := func() string {
+		key := "未设置"
+		if c.AIKey != "" {
+			key = "已设置"
+		}
+		return fmt.Sprintf("AI 广告识别=%t\n接口=%s\nKey=%s，模型=%s\n检测前 %d 条，阈值=%.2f，动作=%s，已拦截=%d", c.AIEnabled, c.AIEndpoint, key, c.AIModel, c.AICount, c.AIThreshold, c.AIAction, p.data.AIBlocked)
+	}
+	if len(a) == 0 {
+		return html.EscapeString(status()) + "\n\n" + HelpText(".", "ai"), nil
+	}
+	switch strings.ToLower(a[0]) {
+	case "on", "off":
+		if a[0] == "on" && (c.AIEndpoint == "" || c.AIKey == "" || c.AIModel == "") {
+			return "", errors.New("请先 .pmc ai set <接口地址> <Key> <模型>")
+		}
+		c.AIEnabled = a[0] == "on"
+	case "set":
+		if len(a) != 4 {
+			return "", errors.New("用法 ai set <接口地址> <Key> <模型>；带 Key 的指令只能发收藏夹")
+		}
+		c.AIEndpoint, c.AIKey, c.AIModel = a[1], a[2], a[3]
+	case "count":
+		n, e := strconv.Atoi(argAt(a, 1))
+		if e != nil || n < 0 {
+			return "", errors.New("count 须为非负整数")
+		}
+		c.AICount = n
+	case "threshold":
+		f, e := strconv.ParseFloat(argAt(a, 1), 64)
+		if e != nil || f <= 0 || f > 1 {
+			return "", errors.New("threshold 须为 0-1 之间的小数")
+		}
+		c.AIThreshold = f
+	case "action":
+		v := strings.ToLower(argAt(a, 1))
+		if v != "delete" && v != "fail" {
+			return "", errors.New("action 只能是 delete 或 fail")
+		}
+		c.AIAction = v
+	case "test":
+		text := strings.TrimSpace(strings.Join(a[1:], " "))
+		if text == "" {
+			return "", errors.New("用法 ai test <文本>")
+		}
+		if c.AIEndpoint == "" || c.AIKey == "" || c.AIModel == "" {
+			return "", errors.New("请先 .pmc ai set <接口地址> <Key> <模型>")
+		}
+		ad, conf, reason, e := aiVerdict(ctx, c, text)
+		if e != nil {
+			return "", fmt.Errorf("AI 判定失败: %w", e)
+		}
+		return fmt.Sprintf("判定：广告=%t，置信度=%.2f，理由=%s（阈值 %.2f，%s）", ad, conf, reason, c.AIThreshold, map[bool]string{true: "会拦截", false: "会放行"}[ad && conf >= c.AIThreshold]), nil
+	default:
+		return "", errors.New("未知 ai 子命令；使用 pmc h ai")
+	}
+	if e := p.saveConfig(c); e != nil {
+		return "", e
+	}
+	return "AI 广告识别配置已保存。\n" + status(), nil
+}
+func argAt(a []string, i int) string {
+	if i < len(a) {
+		return a[i]
+	}
+	return ""
 }

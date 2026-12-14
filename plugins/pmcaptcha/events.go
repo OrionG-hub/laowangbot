@@ -76,7 +76,7 @@ func (p *Plugin) event(ctx context.Context, ev api.Event) error {
 		return errors.Join(p.restrict(ctx, id), p.reply(ctx, id, ev.Text, ev.MessageID))
 	}
 	if has(p.data.Verified, id) {
-		return nil
+		return p.aiCheck(ctx, id, ev)
 	}
 	r, e := p.info(ctx, id)
 	if e != nil {

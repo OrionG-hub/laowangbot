@@ -28,6 +28,13 @@ type Config struct {
 	WLWords          []string `json:"auto_whitelist_words"`
 	BLWords          []string `json:"auto_blacklist_words"`
 	Premium          string   `json:"auto_premium"`
+	AIEnabled        bool     `json:"ai_ad_enabled"`
+	AIEndpoint       string   `json:"ai_ad_endpoint"`
+	AIKey            string   `json:"ai_ad_key"`
+	AIModel          string   `json:"ai_ad_model"`
+	AICount          int      `json:"ai_ad_count"`
+	AIThreshold      float64  `json:"ai_ad_threshold"`
+	AIAction         string   `json:"ai_ad_action"`
 }
 type Record struct {
 	ID       int64  `json:"id"`
@@ -37,14 +44,16 @@ type Record struct {
 	Reason   string `json:"reason,omitempty"`
 }
 type Data struct {
-	Whitelist []int64  `json:"whitelist_user_ids"`
-	Verified  []Record `json:"verified_users"`
-	Failed    []Record `json:"failed_users"`
-	Merged    bool     `json:"_merged_legacy_v1"`
+	Whitelist []int64        `json:"whitelist_user_ids"`
+	Verified  []Record       `json:"verified_users"`
+	Failed    []Record       `json:"failed_users"`
+	Merged    bool           `json:"_merged_legacy_v1"`
+	AICounts  map[string]int `json:"ai_ad_counts,omitempty"`
+	AIBlocked int            `json:"ai_ad_blocked,omitempty"`
 }
 
 func defaults() Config {
-	return Config{Mode: "math", Timeout: 30, Tries: 3, Keyword: "我同意", Initiative: true, History: -1, Groups: -1, Premium: "none", Fail: []string{}, Pass: []string{}, WLWords: []string{}, BLWords: []string{}}
+	return Config{Mode: "math", Timeout: 30, Tries: 3, Keyword: "我同意", Initiative: true, History: -1, Groups: -1, Premium: "none", Fail: []string{}, Pass: []string{}, WLWords: []string{}, BLWords: []string{}, AICount: 5, AIThreshold: 0.7, AIAction: "delete"}
 }
 func validate(c Config) error {
 	if !slices.Contains([]string{"math", "text", "img_digit", "img_mixed"}, c.Mode) {
@@ -65,6 +74,9 @@ func validate(c Config) error {
 		if !slices.Contains([]string{"unmute", "unarchive", "wl", "add_folder"}, a) {
 			return fmt.Errorf("无效通过动作 %s", a)
 		}
+	}
+	if c.AICount < 0 || c.AIThreshold <= 0 || c.AIThreshold > 1 || !slices.Contains([]string{"delete", "fail"}, c.AIAction) {
+		return errors.New("无效 AI 广告识别参数")
 	}
 	return nil
 }
@@ -178,6 +190,13 @@ func cloneData(d Data) Data {
 	d.Whitelist = slices.Clone(d.Whitelist)
 	d.Verified = slices.Clone(d.Verified)
 	d.Failed = slices.Clone(d.Failed)
+	if d.AICounts != nil {
+		m := make(map[string]int, len(d.AICounts))
+		for k, v := range d.AICounts {
+			m[k] = v
+		}
+		d.AICounts = m
+	}
 	return d
 }
 func (p *Plugin) saveData(d Data) error {

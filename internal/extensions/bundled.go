@@ -46,7 +46,11 @@ func registerBundledHelp(a *app.App, external []compiled.Entry) {
 }
 
 func bundledHelp(prefix, name, text string) string {
-	if name == "qdsg" || name == "bh" || name == "pmc" || name == "pmcaptcha" {
+	if name == "pmc" || name == "pmcaptcha" {
+		// pmcaptcha help is already ai-style HTML.
+		return pmcaptcha.HelpText(prefix, "")
+	}
+	if name == "qdsg" || name == "bh" {
 		return pluginapi.PanelHTML(text, name, prefix)
 	}
 	if name == "monitor" {
@@ -64,11 +68,12 @@ func pluginHelpHTML(text, prefix string) (string, bool) {
 			return command.Escape(before) + bundledHelp(prefix, name, help) + command.Escape(after), true
 		}
 	}
-	for _, section := range []string{"", "basic", "captcha", "set", "wl", "record"} {
+	for _, section := range []string{"", "basic", "captcha", "set", "ai", "wl", "record"} {
 		help := pmcaptcha.HelpText(".", section)
 		if strings.Contains(text, help) {
 			before, after, _ := strings.Cut(text, help)
-			return command.Escape(before) + bundledHelp(prefix, "pmcaptcha", help) + command.Escape(after), true
+			help = strings.ReplaceAll(help, "<code>.pmc", "<code>"+command.Escape(prefix)+"pmc")
+			return command.Escape(before) + help + command.Escape(after), true
 		}
 	}
 	return "", false

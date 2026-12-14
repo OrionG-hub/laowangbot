@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	api "github.com/OrionG-hub/laowangbot/pkg/pluginapi"
+	"html"
 	"os"
 	"strconv"
 	"strings"
@@ -93,7 +94,20 @@ func (p *Plugin) Handle(ctx context.Context, r api.Request) api.Response {
 			if len(a) > 0 && a[0] == "status" && err == nil {
 				out.Text += "\n\n【操作入口】\n.pmcaptcha h set\n修改设置。\n.pmcaptcha wl\n查看白名单。\n.pmcaptcha record failed\n查看失败记录。"
 			}
-			if err == nil && (len(a) == 0 || a[0] == "status" || a[0] == "folders" || (len(a) == 1 && (a[0] == "wl" || a[0] == "whitelist")) || (a[0] == "record" && (len(a) == 1 || a[1] != "del")) || a[0] == "h" || a[0] == "help" || a[0] == "?" || strings.Contains(out.Text, HelpText(".", "set")) || strings.Contains(out.Text, HelpText(".", "captcha"))) {
+			if err == nil && strings.Contains(out.Text, "<blockquote expandable>") {
+				// Help output is already ai-style HTML; only fix the prefix.
+				prefix := "."
+				if fields := strings.Fields(r.Text); len(fields) > 0 {
+					for _, name := range []string{"pmcaptcha", "pmc"} {
+						if strings.HasSuffix(fields[0], name) {
+							prefix = strings.TrimSuffix(fields[0], name)
+							break
+						}
+					}
+				}
+				out.Text = strings.ReplaceAll(out.Text, "<code>.pmc", "<code>"+html.EscapeString(prefix)+"pmc")
+				out.HTML = true
+			} else if err == nil && len(a) > 0 && (a[0] == "status" || a[0] == "folders" || (len(a) == 1 && (a[0] == "wl" || a[0] == "whitelist")) || (a[0] == "record" && (len(a) == 1 || a[1] != "del"))) {
 				prefix := "."
 				if fields := strings.Fields(r.Text); len(fields) > 0 {
 					for _, name := range []string{"pmcaptcha", "pmc"} {
