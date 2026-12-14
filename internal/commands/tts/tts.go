@@ -83,6 +83,20 @@ var builtinRoles = map[string]string{
 	"麦辣鸡腿堡": "c293697468924f3089cd9b90520dbc16", "猪八戒": "4313e3ec56f14eb3946630dbdad01059",
 	"夏(中配) 蔚蓝档案": "c5fca4f670214e3cb7fbb9d595552e6e", "蔚蓝档案阿洛娜": "6ec8168d8392467c82358a780b35c5ca",
 	"蔚蓝档案星野": "057265ac020c41a9a91d57c747d3b4c0",
+	// 以下补充自 fish.audio 官方热门中文音色
+	"赛马娘": "0eb38bc974e1459facca38b359e13511", "温柔动听女声": "faccba1a8ac54016bcfc02761285e67f",
+	"嘉岚3.0": "fbe02f8306fc4d3d915e9871722a39d5", "宣传片": "dd43b30d04d9446a94ebe41f301229b5",
+	"千早爱音": "c5c17c9709384ba9a4b294662a2af0b1", "爱丽丝": "e488ebeadd83496b97a3cd472dcd04ab",
+	"贝利亚": "99503144194c45ed8fb998ceac181dcc", "莫提斯": "4ed45d53ee9245d9abf20db5221b19b2",
+	"影视解说": "39ea63baf6c0480cb8148dc7955db78e", "曹操": "f6f293aabfe24e46aff0fc309c233d31",
+	"井芹仁菜": "4ca68a299cb24ae599dbb828dc31a73c", "甜美女主播": "e752df7d20cd4576af9a207520349a33",
+	"曼波": "0f08cacd3e354471a4b94dd00b4cc4a3", "董宇辉": "c7cbda1c101c4ce8906c046f01eca1a2",
+	"派蒙": "eacc56f8ab48443fa84421c547d3b60e", "郭德纲": "7c66db6e457c4d53b1fe428a8c547953",
+	"女主播": "57eab548c7ed4ddc974c4c153cb015b2", "齐静春": "0ab6ea77e6684c76b57bada57c414698",
+	"刘晓艳": "d7f9fafe40de426eac31d938f2bb0a54", "丰川祥子": "8ce20e146c9545619e5f6f4c95564a2d",
+	"若叶睦": "12bc421f1dfd424f9616da7545fd0aeb", "高松灯": "73b1537fdc11434b965ad01857438ec6",
+	"DIO": "5a8e46f1b94c4351aebb8a66b113cec5", "军事纪录片": "64c23dd833354accbf9a5a955a7ad040",
+	"新闻男": "2926cb350f1a426d800bf8c360c3cb94",
 }
 
 // builtinCovers 是自带的封面，和 MiBox 一样只有一个。
