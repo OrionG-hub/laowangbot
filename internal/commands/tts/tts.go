@@ -203,11 +203,19 @@ func apiError(response httpx.Response) error {
 	if utf8.RuneCountInString(reason) > 200 {
 		reason = string([]rune(reason)[:200]) + "…"
 	}
+	withReason := func(prefix string) error {
+		if reason == "" {
+			return kit.Fail(prefix)
+		}
+		return kit.Fail(prefix + "：" + reason)
+	}
 	switch response.Status {
-	case 401, 403:
-		return kit.Fail("API Key 无效（" + strconv.Itoa(response.Status) + "）")
+	case 401:
+		return withReason("API Key 无效（401）")
+	case 403:
+		return withReason("API Key 权限不足或请求被拒绝（403）")
 	case 402:
-		return kit.Fail("fish.audio 账户余额不足")
+		return withReason("fish.audio 账户余额不足")
 	}
 	if reason == "" {
 		return kit.Failf("fish.audio 返回 HTTP %d", response.Status)
@@ -242,8 +250,8 @@ func help(prefix string) string {
 		"• <code>" + p + "t fm 封面链接</code> 给当前角色设封面\n" +
 		"• <code>" + p + "ts [页码]</code> 看角色列表，<code>" + p + "ts 角色名</code> 切换，" +
 		"<code>" + p + "ts 角色名 模型ID</code> 新增并切换\n" +
-		"• <code>" + p + "tk API密钥</code> 设 API Key（发出后命令消息会被改掉，密钥不留在聊天里）\n" +
-		"• <code>" + p + "t model [名称]</code> 看或设 fish.audio 的模型，如 s1、s2-pro、s2.1-pro；" +
+		"• <code>" + p + "tk 你的密钥</code> 设 API Key（发出后命令消息会被改掉，密钥不留在聊天里）\n" +
+		"• <code>" + p + "t model [名称]</code> 看或设 fish.audio 的模型，如 s3-pro、s3-pro-free、s2.1-pro；" +
 		"<code>" + p + "t model default</code> 交给接口决定\n\n" +
 		"API Key 在 https://fish.audio/ 申请，更多角色见 https://fish.audio/zh-CN/app/discovery/ 。" +
 		"一次最多 " + strconv.Itoa(maxText) + " 字，表情和生僻符号会被去掉。只有你本人能用：按字数计费，不借给别人。"
@@ -267,7 +275,7 @@ func Register(a *app.App) {
 		&command.Command{Name: "t", Description: "文字转语音", Usage: "文本 | song 歌名 歌手 文本 | fm 链接 | model", Help: help,
 			Timeout: 3 * time.Minute, Handle: s.speak},
 		&command.Command{Name: "ts", Description: "t 的角色管理", Usage: "[页码|角色名 [模型ID]]", Help: help, Handle: s.roles},
-		&command.Command{Name: "tk", Description: "设置 t 的 API Key", Usage: "API密钥", Help: help, Handle: s.key},
+		&command.Command{Name: "tk", Description: "设置 t 的 API Key", Usage: "你的密钥", Help: help, Handle: s.key},
 	)
 }
 
@@ -417,11 +425,38 @@ func (s *service) roles(ctx context.Context, inv *command.Invocation) error {
 	return inv.Edit(ctx, "✅ 当前角色："+command.Escape(name))
 }
 
-// key 是 .tk：设 API Key。命令消息立刻改掉，密钥不留在聊天记录里。
+// parseAPIKey 从 .tk 参数里提取 API Key，兼容误带的 Bearer 前缀与外层引号，
+// 拒绝多余参数和过短或含非法字符的值。
+func parseAPIKey(args []string, prefix string) (string, error) {
+	if len(args) == 0 {
+		return "", kit.Fail("用法：" + prefix + "tk 你的密钥（在 https://fish.audio/ 申请）")
+	}
+	if len(args) == 2 && strings.EqualFold(args[0], "bearer") {
+		args = args[1:]
+	} else if len(args) > 1 {
+		return "", kit.Fail("❌ 请直接发送 " + prefix + "tk 你的密钥（不要附加 API 等前缀或空格）")
+	}
+	value := strings.TrimSpace(args[0])
+	value = strings.Trim(value, "\"'`“”‘’")
+	value = strings.Map(func(r rune) rune {
+		switch r {
+		case '\u200b', '\u200c', '\u200d', '\ufeff':
+			return -1
+		}
+		return r
+	}, value)
+	if len(value) < 16 || strings.IndexFunc(value, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
+		return "", kit.Fail("❌ API Key 格式无效，请直接发送 " + prefix + "tk 你的密钥")
+	}
+	return value, nil
+}
+
+// key 是 .tk：设 API Key。无论成功与否，只要带了参数就立刻改写命令消息，避免密钥留在聊天记录里。
 func (s *service) key(ctx context.Context, inv *command.Invocation) error {
-	value := strings.TrimSpace(inv.Arg(0))
-	if value == "" {
-		return inv.EditText(ctx, "用法："+inv.Prefix+"tk API密钥（在 https://fish.audio/ 申请）")
+	value, err := parseAPIKey(inv.Args, inv.Prefix)
+	if err != nil {
+		message, _ := kit.IsUserError(err)
+		return inv.EditText(ctx, message)
 	}
 	if err := inv.EditText(ctx, "⏳ 正在保存…"); err != nil {
 		return err
@@ -475,7 +510,7 @@ func (s *service) model(ctx context.Context, inv *command.Invocation, name strin
 		if current == "" {
 			current = "未指定（接口默认）"
 		}
-		return inv.Edit(ctx, "当前模型："+command.Code(current)+"\n可选如 s1、s2-pro、s2.1-pro、s2.1-pro-free，以 fish.audio 文档为准。")
+		return inv.Edit(ctx, "当前模型："+command.Code(current)+"\n可选如 s3-pro、s3-pro-free、s2.1-pro、s2.1-pro-free、s2-pro，以 fish.audio 文档为准。")
 	}
 	if strings.EqualFold(name, "default") {
 		name = ""
