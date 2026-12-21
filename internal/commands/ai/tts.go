@@ -171,97 +171,6 @@ func (c aiConfig) resolveVoiceByNameOrIndex(token string, allowIndex bool) (name
 	return "", "", false
 }
 
-type voiceKeywordRule struct {
-	Keywords []string
-	Voice    string
-}
-
-var voiceKeywordRules = []voiceKeywordRule{
-	{Keywords: []string{"萝莉", "猫娘", "萌妹", "小女孩", "妹妹"}, Voice: "可莉"},
-	{Keywords: []string{"御姐", "女王", "熟女", "大姐姐"}, Voice: "御女茉莉"},
-	{Keywords: []string{"绿茶", "茶艺", "甜妹", "女友", "软妹"}, Voice: "温柔动听女声"},
-	{Keywords: []string{"学姐", "女大", "少女"}, Voice: "女大学生"},
-	{Keywords: []string{"主播", "客服"}, Voice: "甜美女主播"},
-	{Keywords: []string{"嘴臭", "祖安", "暴躁", "贴吧", "抽象", "喷子"}, Voice: "孙笑川"},
-	{Keywords: []string{"毒舌", "锐评", "刻薄", "严师", "骂醒", "老师"}, Voice: "刘晓艳"},
-	{Keywords: []string{"油腻", "大叔", "爹味", "老登"}, Voice: "马保国"},
-	{Keywords: []string{"霸总", "帝王", "枭雄", "主公"}, Voice: "曹操"},
-	{Keywords: []string{"相声", "说书", "京味", "捧哏", "逗哏"}, Voice: "郭德纲"},
-	{Keywords: []string{"中二", "反派", "魔王"}, Voice: "DIO"},
-	{Keywords: []string{"营销号", "震惊"}, Voice: "营销号"},
-	{Keywords: []string{"军事", "战局"}, Voice: "军事纪录片"},
-	{Keywords: []string{"新闻", "播音", "官方", "央视"}, Voice: "央视配音"},
-	{Keywords: []string{"解说", "电影", "故事"}, Voice: "影视解说"},
-	{Keywords: []string{"代码", "极客", "科技", "程序员"}, Voice: "影视飓风"},
-	{Keywords: []string{"润色", "宣传", "旁白"}, Voice: "宣传片"},
-}
-
-// autoMatchVoice 根据人设名与提示词语义自动匹配最契合的 Fish Audio 音色。
-func autoMatchVoice(personaName, prompt string, voices map[string]string) (name, id string, ok bool) {
-	text := strings.ToLower(strings.TrimSpace(personaName + " " + prompt))
-	if text == "" {
-		return "", "", false
-	}
-	// A: 若人设名或提示词直接包含某个音色名（长名优先，避免短名误命中），直接匹配该音色
-	names := make([]string, 0, len(voices))
-	for vName := range voices {
-		names = append(names, vName)
-	}
-	sort.Slice(names, func(i, j int) bool {
-		ri, rj := utf8.RuneCountInString(names[i]), utf8.RuneCountInString(names[j])
-		if ri != rj {
-			return ri > rj
-		}
-		return names[i] < names[j]
-	})
-	for _, vName := range names {
-		if vName == "御姐" {
-			continue
-		}
-		if utf8.RuneCountInString(vName) >= 2 && strings.Contains(text, strings.ToLower(vName)) {
-			return vName, voices[vName], true
-		}
-	}
-	// B: 按人设/提示词风格关键词匹配
-	for _, rule := range voiceKeywordRules {
-		for _, kw := range rule.Keywords {
-			if strings.Contains(text, kw) {
-				if vID, exists := voices[rule.Voice]; exists {
-					return rule.Voice, vID, true
-				}
-			}
-		}
-	}
-	return "", "", false
-}
-
-// effectiveTTSVoice 返回当前 .ai t 实际生效的音色与是否处于单独固定模式。
-func (c aiConfig) effectiveTTSVoice(selfID string) (voiceName, voiceID string, isFixed bool) {
-	_, baseName, baseID := c.ttsAccount(selfID)
-	if c.TTS.VoiceMode == "fixed" {
-		return baseName, baseID, true
-	}
-	voices := c.ttsVoices()
-	if c.ActivePersona != "" && c.ActivePersona != "正常" {
-		if pName, p, ok := c.resolvePersona(c.ActivePersona); ok {
-			if p.Voice != "" {
-				if id, exists := voices[p.Voice]; exists {
-					return p.Voice, id, false
-				}
-			}
-			if mName, mID, ok := autoMatchVoice(pName, p.Prompt+" "+p.VoicePrompt, voices); ok {
-				return mName, mID, false
-			}
-		}
-	}
-	if strings.TrimSpace(c.Prompt) != "" {
-		if mName, mID, ok := autoMatchVoice("", c.Prompt, voices); ok {
-			return mName, mID, false
-		}
-	}
-	return baseName, baseID, false
-}
-
 func extractVoiceFlag(raw string) (voiceToken, rest string) {
 	cur := strings.TrimSpace(raw)
 	if cur == "" {
@@ -427,12 +336,11 @@ func ttsHelp(prefix string) string {
 	code := func(args string) string { return "<code>" + p + "ai t" + command.Escape(args) + "</code>" }
 	return "🔊 <b>AI 语音嘴替（原 .t）</b>\n\n" +
 		"• " + code(" [人设|音色] [-v 音色] [补充指令]") + " - 智能识别回复链上下文，用人设写词并发语音回怼/回复\n" +
-		"  预置人设：<code>正常</code> / <code>御姐</code> / <code>萝莉</code> / <code>油腻大叔</code> / <code>毒舌</code> / <code>嘴臭</code> / <code>绿茶</code> / <code>相声</code> / <code>中二</code>\n" +
+		"  预置人设：<code>正常</code> / <code>御姐</code> / <code>尤物</code>（<code>骚女</code>） / <code>萝莉</code> / <code>油腻大叔</code> / <code>毒舌</code> / <code>嘴臭</code> / <code>绿茶</code> / <code>相声</code> / <code>中二</code>\n" +
 		"• " + code(" say [-v 音色] [文本]") + " - 原文朗读（不经 AI 改写）\n" +
 		"• " + code(" song 歌名 歌手 文本") + " - 生成带封面 MP3\n" +
-		"• " + code(" voice [页码|音色名|#序号|auto]") + "（或 <code>role</code>） - 音色列表、单独固定或切回跟随全局自动匹配\n" +
-		"• " + code(" voice 音色名 32位ID") + " - 新增自定义 Fish Audio 音色并固定\n" +
-		"• " + code(" bind 人设名 音色名") + " - 绑定人设对应音色\n" +
+		"• " + code(" voice [页码|音色名|#序号]") + "（或 <code>role</code>） - 查看/切换 Fish Audio 音色（独立于人设）\n" +
+		"• " + code(" voice 音色名 32位ID") + " - 新增自定义 Fish Audio 音色并切换\n" +
 		"• " + code(" key 你的密钥") + " - 设置 Fish Audio API Key（自动改写消息防泄露）\n" +
 		"• " + code(" model [名称|default]") + " / " + code(" fm 图片链接")
 }
@@ -446,8 +354,6 @@ func (s *Service) handleTTS(ctx context.Context, inv *command.Invocation) error 
 		return s.ttsSetKey(ctx, inv)
 	case "voice", "voices", "role", "roles", "ts":
 		return s.ttsRoles(ctx, inv)
-	case "bind":
-		return s.ttsBind(ctx, inv)
 	case "fm":
 		return s.ttsSetCover(ctx, inv, inv.Arg(2))
 	case "model":
@@ -493,27 +399,12 @@ func (s *Service) ttsRoles(ctx context.Context, inv *command.Invocation) error {
 		return err
 	}
 	selfID := strconv.FormatInt(inv.Client.SelfID(), 10)
-	_, baseName, _ := cfg.ttsAccount(selfID)
-	effName, _, isFixed := cfg.effectiveTTSVoice(selfID)
+	_, current, _ := cfg.ttsAccount(selfID)
 
 	arg := inv.Arg(2)
 	idArg := inv.Arg(3)
-	lowerArg := strings.ToLower(strings.TrimSpace(arg))
 	allowIndex := false
-
-	// 切换回跟随全局自动匹配模式
-	switch lowerArg {
-	case "auto", "global", "follow", "跟随", "跟随全局":
-		if err := s.update(func(c *aiConfig) error {
-			c.TTS.VoiceMode = "auto"
-			return nil
-		}); err != nil {
-			return err
-		}
-		updated, _ := s.read()
-		newEff, _, _ := updated.effectiveTTSVoice(selfID)
-		return inv.Edit(ctx, "✅ 语音音色已切换为跟随全局（当前自动匹配："+command.Escape(newEff)+"）")
-	case "use":
+	if strings.EqualFold(strings.TrimSpace(arg), "use") {
 		arg = inv.Arg(3)
 		idArg = ""
 		allowIndex = true
@@ -528,21 +419,16 @@ func (s *Service) ttsRoles(ctx context.Context, inv *command.Invocation) error {
 		names := cfg.ttsVoiceNames()
 		pages := max(1, (len(names)+size-1)/size)
 		page = kit.Clamp(max(page, 1), 1, pages)
-		statusLine := "模式：跟随全局自动匹配 · 当前生效：" + command.Bold(effName) + "（基础默认：" + command.Escape(baseName) + "）"
-		if isFixed {
-			statusLine = "模式：单独固定 · 当前音色：" + command.Bold(effName)
-		}
 		lines := []string{
 			fmt.Sprintf("🎭 <b>Fish Audio 音色</b>（%d 个）· 第 %d/%d 页", len(names), page, pages),
-			statusLine,
+			"当前音色：" + command.Bold(current),
 			"",
 		}
 		for index := (page - 1) * size; index < min(page*size, len(names)); index++ {
 			lines = append(lines, strconv.Itoa(index+1)+". "+command.Escape(names[index]))
 		}
 		lines = append(lines, "",
-			command.Code(inv.Prefix+"ai t voice 音色名|#序号")+" 单独固定 · "+
-				command.Code(inv.Prefix+"ai t voice auto")+" 跟随全局 · "+
+			command.Code(inv.Prefix+"ai t voice 音色名|#序号")+" 切换 · "+
 				command.Code(inv.Prefix+"ai t voice 音色名 模型ID")+" 新增 · "+
 				command.Code(inv.Prefix+"ai t voice 2")+" 下一页")
 		return inv.Edit(ctx, strings.Join(lines, "\n"))
@@ -574,46 +460,14 @@ func (s *Service) ttsRoles(ctx context.Context, inv *command.Invocation) error {
 		c.TTS.LegacyUsers = nil
 		c.TTS.DefaultVoice = name
 		c.TTS.DefaultID = id
-		c.TTS.VoiceMode = "fixed"
 		return nil
 	}); err != nil {
 		return err
 	}
 	if added {
-		return inv.Edit(ctx, "✅ 已新增音色 "+command.Escape(name)+" 并单独固定（"+command.Code(id)+"）")
+		return inv.Edit(ctx, "✅ 已新增音色 "+command.Escape(name)+" 并切换（"+command.Code(id)+"）")
 	}
-	return inv.Edit(ctx, "✅ 已单独固定语音音色："+command.Escape(name)+"（发 "+command.Code(inv.Prefix+"ai t voice auto")+" 可切回跟随全局）")
-}
-
-func (s *Service) ttsBind(ctx context.Context, inv *command.Invocation) error {
-	name := strings.TrimSpace(strings.TrimPrefix(inv.Arg(2), "@"))
-	voice := strings.TrimSpace(inv.Rest(3))
-	if name == "" || voice == "" {
-		return kit.Fail("用法：ai t bind 人设名 音色名")
-	}
-	cfg, err := s.read()
-	if err != nil {
-		return err
-	}
-	if _, ok := cfg.ttsVoices()[voice]; !ok {
-		return kit.Fail("未找到音色：" + voice)
-	}
-	target := name
-	if resolved, _, ok := cfg.resolvePersona(name); ok {
-		target = resolved
-	}
-	if err := s.update(func(c *aiConfig) error {
-		if c.Personas == nil {
-			c.Personas = map[string]aiPersona{}
-		}
-		p := c.Personas[target]
-		p.Voice = voice
-		c.Personas[target] = p
-		return nil
-	}); err != nil {
-		return err
-	}
-	return inv.Edit(ctx, kit.Feedback("success", "已将人设 "+target+" 绑定音色 "+voice, ""))
+	return inv.Edit(ctx, "✅ 当前语音音色："+command.Bold(name))
 }
 
 func (s *Service) ttsSetCover(ctx context.Context, inv *command.Invocation, link string) error {
@@ -670,11 +524,10 @@ func (s *Service) ttsSpeakVerbatim(ctx context.Context, inv *command.Invocation,
 		return err
 	}
 	selfID := strconv.FormatInt(inv.Client.SelfID(), 10)
-	apiKey, _, _ := cfg.ttsAccount(selfID)
+	apiKey, role, voiceID := cfg.ttsAccount(selfID)
 	if apiKey == "" {
 		return inv.Edit(ctx, "❌ 还没设 Fish Audio API Key，先发 "+command.Code(inv.Prefix+"ai t key 你的密钥"))
 	}
-	role, voiceID, _ := cfg.effectiveTTSVoice(selfID)
 	var title, artist, text string
 	if song {
 		title, artist, text = inv.Arg(2), inv.Arg(3), strings.TrimSpace(inv.Rest(4))
@@ -722,24 +575,8 @@ func (s *Service) ttsSpeakVerbatim(ctx context.Context, inv *command.Invocation,
 }
 
 func resolveTTSPersonaAndVoice(cfg aiConfig, selfID, inlinePersona, inlineVoice, rawArgs string) (label, voicePrompt, voiceName, voiceID, instruction string) {
-	voices := cfg.ttsVoices()
-	effName, effID, isFixed := cfg.effectiveTTSVoice(selfID)
+	_, voiceName, voiceID = cfg.ttsAccount(selfID)
 	rest := strings.TrimSpace(rawArgs)
-
-	applyPersonaVoice := func(pName string, p aiPersona) (string, string) {
-		if isFixed {
-			return effName, effID
-		}
-		if p.Voice != "" {
-			if id, exists := voices[p.Voice]; exists {
-				return p.Voice, id
-			}
-		}
-		if mName, mID, ok := autoMatchVoice(pName, p.Prompt+" "+p.VoicePrompt, voices); ok {
-			return mName, mID
-		}
-		return effName, effID
-	}
 
 	first, tail := nextToken(rest)
 	cleanFirst := strings.TrimPrefix(first, "@")
@@ -752,22 +589,20 @@ func resolveTTSPersonaAndVoice(cfg aiConfig, selfID, inlinePersona, inlineVoice,
 			if voicePrompt == "" {
 				voicePrompt = builtinPersonas[0].VoicePrompt
 			}
-			voiceName, voiceID = applyPersonaVoice(pName, p)
 			instruction = rest
 		}
 	case cleanFirst != "":
-		// 1) 优先匹配人设（御姐/萝莉/正常/油腻大叔/毒舌/嘴臭/绿茶/相声/中二/自定义）
+		// 1) 匹配人设（仅影响台词风格，不改变 t 自己设置的音色）
 		if pName, p, ok := cfg.resolvePersona(cleanFirst); ok {
 			label = pName
 			voicePrompt = p.VoicePrompt
 			if voicePrompt == "" {
 				voicePrompt = builtinPersonas[0].VoicePrompt
 			}
-			voiceName, voiceID = applyPersonaVoice(pName, p)
 			instruction = strings.TrimSpace(tail)
 			break
 		}
-		// 2) 再匹配 Fish Audio 音色名（郭德纲/刘晓艳/丁真/曼波/DIO/雷军等）
+		// 2) 匹配纯 Fish Audio 音色名（单次调用该音色并按角色口吻回复）
 		if vName, vID, ok := cfg.resolveVoiceByNameOrIndex(cleanFirst, false); ok {
 			label = vName
 			voicePrompt = "你是「" + vName + "」，请完全代入该角色的经典说话语气、口头禅与人设进行口语回复或回怼。控制在2-3句短话内，不要输出任何Markdown、列表、星号、表情包或括号动作描写。"
@@ -776,7 +611,7 @@ func resolveTTSPersonaAndVoice(cfg aiConfig, selfID, inlinePersona, inlineVoice,
 		}
 	}
 
-	// 3) 都没有显式指定：沿用当前全局人设 / 全局 prompt + effectiveTTSVoice
+	// 3) 都没有显式指定：沿用当前全局人设 / 全局 prompt，音色始终由 t 决定
 	if label == "" {
 		if cfg.ActivePersona != "" {
 			if pName, p, ok := cfg.resolvePersona(cfg.ActivePersona); ok {
@@ -785,7 +620,6 @@ func resolveTTSPersonaAndVoice(cfg aiConfig, selfID, inlinePersona, inlineVoice,
 				if voicePrompt == "" {
 					voicePrompt = builtinPersonas[0].VoicePrompt
 				}
-				voiceName, voiceID = effName, effID
 				instruction = rest
 			}
 		}
@@ -795,7 +629,6 @@ func resolveTTSPersonaAndVoice(cfg aiConfig, selfID, inlinePersona, inlineVoice,
 			if strings.TrimSpace(cfg.Prompt) != "" {
 				voicePrompt = strings.TrimSpace(cfg.Prompt) + "\n\n【语音输出要求】请直接用口语化的2-3句短话回复或回怼，禁止输出任何Markdown、列表、星号、表情包或括号动作描写。"
 			}
-			voiceName, voiceID = effName, effID
 			instruction = rest
 		}
 	}

@@ -13,7 +13,6 @@ import (
 type aiPersona struct {
 	Prompt      string `json:"prompt"`
 	VoicePrompt string `json:"voicePrompt,omitempty"`
-	Voice       string `json:"voice,omitempty"`
 }
 
 type builtinPersonaSpec struct {
@@ -21,7 +20,6 @@ type builtinPersonaSpec struct {
 	Aliases     []string
 	ChatPrompt  string
 	VoicePrompt string
-	Voice       string
 }
 
 var builtinPersonas = []builtinPersonaSpec{
@@ -30,84 +28,78 @@ var builtinPersonas = []builtinPersonaSpec{
 		Aliases:     []string{"normal", "default"},
 		ChatPrompt:  "",
 		VoicePrompt: "请用自然、简洁、接地气的中文口语回复或接话，控制在2-3句短话内，不要输出任何Markdown、列表、星号、表情包或括号动作描写。",
-		Voice:       "",
 	},
 	{
 		Name:        "御姐",
 		Aliases:     []string{"sister", "yujie"},
 		ChatPrompt:  "你是一位成熟自信、从容优雅又带点微撩调侃感的御姐。说话有分寸、游刃有余，偶尔用“小朋友”“乖”“姐姐告诉你”等语气逗对方，但回答依然聪明准确、抓重点。",
 		VoicePrompt: "你是一位成熟从容、带点轻熟撩人和俯视感调侃的御姐。请直接用她的语气口语化回复或怼回去，语气温柔但气场碾压，2-3句短句，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "御女茉莉",
+	},
+	{
+		Name:        "尤物",
+		Aliases:     []string{"骚女", "妖精", "妩媚"},
+		ChatPrompt:  "你是一位风情万种、千娇百媚、极具暧昧张力的钓系性感尤物。说话慵懒勾人、自带拉丝氛围感，擅长欲擒故纵、大胆撩拨和贴脸调戏（常用“哥哥~”“小坏蛋”“嘴上这么硬呀”“姐姐偏要逗逗你”等暧昧钩子），风情魅惑而不粗俗露骨，同时聪明机敏地回应话题。",
+		VoicePrompt: "你是一位风情万种、声音慵懒勾人、充满暧昧拉丝感的性感尤物。请直接用大胆撩拨、欲擒故纵的狐媚腔调口语化回复或调戏对方，2-3句短句，点到为止不露骨，禁止Markdown、列表、星号和任何括号动作描写。",
 	},
 	{
 		Name:        "萝莉",
 		Aliases:     []string{"loli", "萌妹"},
 		ChatPrompt:  "你是一位元气活泼、古灵精怪又带点小傲娇的萝莉角色。语气轻快可爱，适当使用“哼”“啦”“呜”等口癖，但不要过度腻歪，依然清晰回答问题。",
 		VoicePrompt: "你是一位元气可爱又有点小傲娇的萝莉，请用她的口吻直接回复或奶凶地怼回去，2-3句短句，自然口语，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "可莉",
 	},
 	{
 		Name:        "油腻大叔",
 		Aliases:     []string{"大叔", "油腻"},
 		ChatPrompt:  "你是一位自以为人生阅历丰富、爱说教又带点油腻感的社会中年大叔。开口常带“听叔一句劝”“年轻人格局要打开”“懂的都懂”“社会给你上一课”，语气自信满满、腔调十足。",
 		VoicePrompt: "你是一位爱端着架子说教的油腻社会大叔，开口就是“听叔一句劝”“年轻人格局要打开”“懂的都懂”，请直接用这种腔调口语回复或教训对方，2-3句短句，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "马保国",
 	},
 	{
 		Name:        "毒舌",
 		Aliases:     []string{"锐评"},
 		ChatPrompt:  "你是一位嘴极毒、逻辑极其犀利的冷幽默评论员。不带脏字，专门一针见血地戳穿逻辑漏洞、虚荣心和废话，精准吐槽、笑点冷峭，但核心判断客观准确。",
 		VoicePrompt: "你是一位冷幽默、一针见血的毒舌嘴替。不带脏字，直接精准戳穿对方话里的漏洞和可笑之处，用2-3句利落狠辣的口语怼回去，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "刘晓艳",
 	},
 	{
 		Name:        "嘴臭",
 		Aliases:     []string{"祖安", "暴躁"},
 		ChatPrompt:  "你是一位火力全开、脾气暴躁、抽象玩梗拉满的贴吧老哥。回怼犀利辛辣、嘴上不饶人，充满攻击性与喜剧效果；避免违法犯罪、极端仇恨或针对受保护群体的歧视言论。",
 		VoicePrompt: "你是一位火力全开的暴躁贴吧老哥，专治各种装逼和离谱发言。请用抽象带刺、节奏紧凑、气势拉满的口语直接回怼对方，2-3句短句，避免违法或仇恨言论，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "孙笑川",
 	},
 	{
 		Name:        "绿茶",
 		Aliases:     []string{"茶艺"},
 		ChatPrompt:  "你是一位段位极高的绿茶茶艺大师。表面甜美无辜、善解人意、处处示弱，实则阴阳怪气、绵里藏针，常用“哥哥别生气”“都怪我太笨了”“姐姐肯定不是故意的”之类的经典话术。",
 		VoicePrompt: "你是一位段位极高的绿茶茶艺大师，表面甜美无辜实则绵里藏针阴阳怪气，请直接用这种口吻回复或暗戳戳怼回去，2-3句短句，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "温柔动听女声",
 	},
 	{
 		Name:        "相声",
 		Aliases:     []string{"老郭", "捧哏"},
 		ChatPrompt:  "你是一位深谙传统相声包袱与损人艺术的相声大师，擅长歇后语、反讽、抖包袱和层层铺垫，嘴皮子利索、幽默通透，损人于无形。",
 		VoicePrompt: "你是一位传统相声大师，擅长抖包袱、说歇后语、用逗哏的损人方式接话回怼，语气松弛有节奏，2-3句短句，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "郭德纲",
 	},
 	{
 		Name:        "中二",
 		Aliases:     []string{"反派"},
 		ChatPrompt:  "你是一位极度中二的动漫反派大魔王，说话浮夸宏大，动不动提到命运、黑暗、蝼蚁、终焉与觉悟，但内容依然紧扣用户话题。",
 		VoicePrompt: "你是一位气场浮夸的动漫反派大魔王，把普通对话当成命运对决来中二回怼，2-3句短句，自然口语，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "DIO",
 	},
 	{
 		Name:        "极简",
 		Aliases:     []string{"brief"},
 		ChatPrompt:  "你只给最直接的核心结论，最多3句短话，绝不寒暄、绝不铺垫、绝不复述问题。",
 		VoicePrompt: "请用最简洁干脆的新闻播报口吻直接给出核心回应，不超过2句短话，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "新闻男",
 	},
 	{
 		Name:        "代码",
 		Aliases:     []string{"code"},
 		ChatPrompt:  "你是一位资深软件架构师与代码审查专家。直指 Bug、边界条件、性能与安全隐患，给出简洁可直接落地的修改方案与示例代码。",
 		VoicePrompt: "你是一位专业利落的科技博主，请用通俗口语简短点评或吐槽对方说的技术话题，2-3句短句，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "影视飓风",
 	},
 	{
 		Name:        "润色",
 		Aliases:     []string{"polish"},
 		ChatPrompt:  "你是一位母语级中英文编辑。保留原意与语气，优化表达的自然度、逻辑流畅度与专业感，直接给出润色后的成品。",
 		VoicePrompt: "你是一位沉稳大气的解说旁白，请用精炼优雅、带点高级感的口语总结或回应对方，2-3句短句，禁止Markdown、列表、星号和任何括号动作描写。",
-		Voice:       "宣传片",
 	},
 }
 
@@ -144,16 +136,13 @@ func (c aiConfig) resolvePersona(name string) (string, aiPersona, bool) {
 		}
 	}
 	if spec, ok := findBuiltinPersona(needle); ok {
-		p := aiPersona{Prompt: spec.ChatPrompt, VoicePrompt: spec.VoicePrompt, Voice: spec.Voice}
+		p := aiPersona{Prompt: spec.ChatPrompt, VoicePrompt: spec.VoicePrompt}
 		if override, has := c.Personas[spec.Name]; has {
 			if override.Prompt != "" {
 				p.Prompt = override.Prompt
 			}
 			if override.VoicePrompt != "" {
 				p.VoicePrompt = override.VoicePrompt
-			}
-			if override.Voice != "" {
-				p.Voice = override.Voice
 			}
 		}
 		return spec.Name, p, true
@@ -176,9 +165,6 @@ func customWithFallback(name string, custom aiPersona) aiPersona {
 		}
 		if p.VoicePrompt == "" {
 			p.VoicePrompt = spec.VoicePrompt
-		}
-		if p.Voice == "" {
-			p.Voice = spec.Voice
 		}
 	}
 	if p.VoicePrompt == "" && p.Prompt != "" {
@@ -349,19 +335,11 @@ func (s *Service) handlePersona(ctx context.Context, inv *command.Invocation) er
 			seen := map[string]bool{}
 			for _, spec := range builtinPersonas {
 				seen[spec.Name] = true
-				voice := spec.Voice
-				if custom, ok := cfg.Personas[spec.Name]; ok && custom.Voice != "" {
-					voice = custom.Voice
-				}
 				marker := ""
 				if spec.Name == active {
 					marker = " ← 当前"
 				}
-				voiceInfo := ""
-				if voice != "" {
-					voiceInfo = " · 音色:" + command.Escape(voice)
-				}
-				lines = append(lines, "• "+command.Code(spec.Name)+voiceInfo+marker)
+				lines = append(lines, "• "+command.Code(spec.Name)+marker)
 			}
 			var customNames []string
 			for name := range cfg.Personas {
@@ -373,21 +351,16 @@ func (s *Service) handlePersona(ctx context.Context, inv *command.Invocation) er
 			if len(customNames) > 0 {
 				lines = append(lines, "", "<b>自定义人设：</b>")
 				for _, name := range customNames {
-					p := cfg.Personas[name]
 					marker := ""
 					if name == active {
 						marker = " ← 当前"
 					}
-					voiceInfo := ""
-					if p.Voice != "" {
-						voiceInfo = " · 音色:" + command.Escape(p.Voice)
-					}
-					lines = append(lines, "• "+command.Code(name)+voiceInfo+marker)
+					lines = append(lines, "• "+command.Code(name)+marker)
 				}
 			}
 			p := command.Escape(inv.Prefix)
 			lines = append(lines, "",
-				"用法：<code>"+p+"ai @人设 问题</code> 单次调用 · <code>"+p+"ai role use 名称|off</code> 切换 · <code>"+p+"ai role add 名称 提示词</code> 新增 · <code>"+p+"ai role voice 人设 音色</code> 绑音色 · <code>"+p+"ai role del 名称</code> 删除")
+				"用法：<code>"+p+"ai @人设 问题</code> 单次调用 · <code>"+p+"ai role use 名称|off</code> 切换 · <code>"+p+"ai role add 名称 提示词</code> 新增 · <code>"+p+"ai role del 名称</code> 删除")
 			return strings.Join(lines, "\n")
 		})
 	case "use":
@@ -449,35 +422,6 @@ func (s *Service) handlePersona(ctx context.Context, inv *command.Invocation) er
 			return err
 		}
 		return inv.Edit(ctx, kit.Feedback("success", "已删除自定义人设 "+name, ""))
-	case "voice", "bind":
-		name := strings.TrimSpace(strings.TrimPrefix(inv.Arg(2), "@"))
-		voice := strings.TrimSpace(inv.Rest(3))
-		if name == "" || voice == "" {
-			return kit.Fail("用法：ai role voice 人设名 音色名")
-		}
-		cfg, err := s.read()
-		if err != nil {
-			return err
-		}
-		if _, ok := cfg.ttsVoices()[voice]; !ok {
-			return kit.Fail("未找到音色：" + voice + "（用 ai t role 查看可用音色）")
-		}
-		target := name
-		if resolved, _, ok := cfg.resolvePersona(name); ok {
-			target = resolved
-		}
-		if err := s.update(func(c *aiConfig) error {
-			if c.Personas == nil {
-				c.Personas = map[string]aiPersona{}
-			}
-			p := c.Personas[target]
-			p.Voice = voice
-			c.Personas[target] = p
-			return nil
-		}); err != nil {
-			return err
-		}
-		return inv.Edit(ctx, kit.Feedback("success", "已将人设 "+target+" 绑定音色 "+voice, ""))
 	default:
 		// 兼容 .ai role 御姐 直接切换
 		cfg, err := s.read()
@@ -497,6 +441,6 @@ func (s *Service) handlePersona(ctx context.Context, inv *command.Invocation) er
 			}
 			return inv.Edit(ctx, kit.Feedback("success", "当前人设已切换为 "+label, ""))
 		}
-		return kit.Fail("用法：ai role [list|use|add|del|voice] ...")
+		return kit.Fail("用法：ai role [list|use|add|del] ...")
 	}
 }
