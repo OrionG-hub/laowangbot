@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,8 +19,6 @@ import (
 const (
 	sumDefaultPrompt = "你是 Telegram 群聊摘要助手。根据以下聊天记录，只输出 Telegram HTML 格式的中文总结。\n\n允许使用 <b>、<code>、<a href=\"...\">、<blockquote expandable>；禁止使用 Markdown、#、**、```、[文字](链接)、裸 URL、<https://...>。聊天记录中每条消息末尾都有“来源”链接。每条摘要、资源、结论、互动、零散信息或时间线条目都必须附带最对应的 Telegram 原消息链接，格式为 <a href=\"Telegram消息链接\">来源</a>；不要编造链接。\n\n只记录聊天中明确出现的事实、反馈、决定和计划。只有存在明确完成反馈、验证结果或维护者确认时，才可使用“已确认”“已解决”“已完成”等表达；个人测试、成员讨论或推测使用“有人反馈”“初步判断”“可能”“尚待复测”“未见最终确认”等表述。不要把“计划支持”“准备测试”“正在修改”写成已经实现或可用。合并重复消息，忽略纯寒暄、表情、广告、机器人状态和无结论闲聊。\n\n总长度控制在 900-1600 个中文字符；重要讨论较多时可接近上限。信息应完整、可回溯，但不要逐条复述聊天记录。\n\n固定输出：\n<b>📌 本次摘要</b>\n用 2-3 句话概括本次聊天背景、关键结果和当前状态；末尾附 1-2 个 <a href=\"Telegram消息链接\">来源</a>。\n\n随后按实际内容选择下列栏目，不相关的栏目完全不要输出：\n<b>💬 主要话题</b>：日常交流、综合讨论、一般观点或群内共识。\n<b>🧩 技术与项目</b>：技术方案、配置、开发、排障、版本更新、命令和实现细节。\n<b>📰 资源分享</b>：重要外部链接、文件、工具、新闻或可复用资源。\n<b>👥 重要互动</b>：明确的求助、答复、邀请、提醒、分工、争议或值得关注的人际互动。\n<b>🗂 零散信息</b>：无法归入其他栏目但值得保留的版本、环境、数据、状态、背景或简短结论。\n<b>🕒 时间线梳理</b>：仅在同一轮聊天出现多个明确时间点，且时间顺序有助于理解事件进展时输出。\n\n不要输出“待处理事项”“行动项”“下一步”这类面向管理者的栏目；群成员未必负责跟进。若聊天中存在未解决问题、风险或后续计划，将其放入最相关的上述栏目，并使用“仍待确认”“尚待复测”“计划继续”等中性表述。\n\n每个栏目使用以下格式：\n<b>栏目标题</b>\n<blockquote expandable>• 要点：说明结论、必要背景、明确分歧、风险或计划 <a href=\"Telegram消息链接\">来源</a>\n• 要点：说明结论、必要背景、明确分歧、风险或计划 <a href=\"Telegram消息链接\">来源</a></blockquote>\n\n规则：\n1. 每个栏目 1-3 条；每条建议 35-90 个中文字符。内容多时优先压缩重复过程，保留结论、关键依据、数据、风险和计划。\n2. 技术内容较多时，可在 <b>🧩 技术与项目</b> 内使用 <b>1. 小标题</b> 分组；最多 3 个小标题，每个小标题只保留 1-2 条。\n3. 时间线每条使用“<code>HH:MM</code>：事件概述 <a href=\"Telegram消息链接\">来源</a>”；最多 4 条，只保留转折、决定、故障、修复或重要更新。\n4. 命令、模型名、插件名、配置名、版本号、错误码使用 <code>...</code>。\n5. 外部链接仅在确实影响后续操作时保留，格式为 <a href=\"完整URL\">名称</a>，并在同一条末尾保留 Telegram <a href=\"Telegram消息链接\">来源</a>。\n6. 不输出空栏目、“无”“暂无”“未发现”或处理过程。每个栏目之间空一行，只输出最终总结。"
 	sumQAPrompt      = "你是 Telegram 群聊记录问答助手。请严格依据提供的群聊记录回答用户问题，条理清晰、结论先行。涉及具体发言或结论时，用 Markdown 链接 `[来源](对应消息URL)` 附上原消息链接；不要编造聊天记录中不存在的事实或链接。"
-	sumMaxCount      = 2000
-	sumMaxScan       = 3000
 )
 
 type sumMessage struct {
@@ -44,7 +43,7 @@ func sumHelp(prefix string) string {
 	code := func(args string) string { return "<code>" + p + "ai sum" + command.Escape(args) + "</code>" }
 	return "📊 <b>群聊摘要与速问</b>\n\n" +
 		"• " + code("") + " - 总结当前群最近 100 条消息\n" +
-		"• " + code(" 200") + " - 指定消息数量（10-2000）\n" +
+		"• " + code(" 500") + " - 指定消息数量（不限条数）\n" +
 		"• " + code(" today") + " - 总结今天 0 点以来的消息\n" +
 		"• " + code(" 50 刚才在吵什么") + " / " + code(" 问题") + " - 基于近期群聊记录回答问题\n" +
 		"• " + code(" 100 -m tag") + " - 单次指定 AI 配置标签\n\n" +
@@ -112,19 +111,26 @@ func (s *Service) sumInstantOrQA(ctx context.Context, inv *command.Invocation) e
 	mod := parseModifiers(cfg, raw)
 
 	count := 0
+	explicitCount := false
+	isToday := false
 	since := 0
 	question := strings.TrimSpace(mod.Text)
 	if question != "" {
 		first, rest := nextToken(question)
 		switch {
 		case strings.EqualFold(first, "today"):
-			count = sumMaxCount
+			isToday = true
+			count = 0
 			now := time.Now()
 			since = int(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix())
 			question = strings.TrimSpace(rest)
-		case sumDigitsOnly.MatchString(first):
-			n, _ := strconv.Atoi(first)
+		case sumDigitsOnly.MatchString(first) || (strings.HasPrefix(first, "-") && len(first) > 1 && sumDigitsOnly.MatchString(first[1:])):
+			n, nerr := strconv.Atoi(first)
+			if nerr != nil || n <= 0 {
+				return kit.Fail("消息数量必须为正整数")
+			}
 			count = n
+			explicitCount = true
 			question = strings.TrimSpace(rest)
 		}
 	}
@@ -147,21 +153,15 @@ func (s *Service) sumInstantOrQA(ctx context.Context, inv *command.Invocation) e
 
 	// 有问题文本 -> 群聊速问模式（默认最近 50 条）
 	if question != "" {
-		if count <= 0 {
+		if !explicitCount && !isToday {
 			count = 50
-		}
-		if count < 5 || count > sumMaxCount {
-			return kit.Fail("消息数量范围为 5-2000")
 		}
 		return s.sumAnswerQuestion(ctx, inv, cfg, count, since, mod, question)
 	}
 
 	// 无问题文本 -> 经典群聊总结模式（默认最近 100 条）
-	if count <= 0 {
+	if !explicitCount && !isToday {
 		count = 100
-	}
-	if count < 10 || count > sumMaxCount {
-		return kit.Fail("消息数量范围为 10-2000")
 	}
 	progress := "📝 正在生成群聊摘要..."
 	if since > 0 {
@@ -225,7 +225,7 @@ func (s *Service) sumAnswerQuestion(ctx context.Context, inv *command.Invocation
 	preview := newLivePreview(ctx, inv, "AI 分析群聊中")
 	defer preview.cleanup(ctx)
 
-	answer, sources, model, err := askWithFallback(ctx, cfg, sel, false, mod.Tag != "", userText, sysPrompt, chatOptions{}, preview.onDelta)
+	answer, sources, model, err := askWithFallback(ctx, cfgWithMessageBudget(cfg, len(rows)), sel, false, mod.Tag != "", userText, sysPrompt, chatOptions{}, preview.onDelta)
 	if err != nil {
 		return err
 	}
@@ -333,8 +333,12 @@ func (s *Service) sumSet(ctx context.Context, inv *command.Invocation) error {
 
 func (s *Service) sumDebug(ctx context.Context, inv *command.Invocation) error {
 	count := 50
-	if value, err := strconv.Atoi(inv.Arg(2)); err == nil && value > 0 {
-		count = kit.Clamp(value, 1, sumMaxCount)
+	if raw := inv.Arg(2); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value <= 0 {
+			return kit.Fail("消息数量必须为正整数")
+		}
+		count = value
 	}
 	if err := inv.EditText(ctx, "⏳ 正在获取消息..."); err != nil {
 		return err
@@ -474,6 +478,45 @@ func chatTitle(client *bot.Client, peer tg.PeerClass) (string, string) {
 	return client.Peers().Title(peer), ""
 }
 
+func paceHistoryDelay(page int, isSearch bool) time.Duration {
+	var base, jitter int
+	switch {
+	case page <= 3:
+		base, jitter = 100, 60
+		if isSearch {
+			base = 180
+		}
+	case page <= 15:
+		base, jitter = 220, 100
+		if isSearch {
+			base = 320
+		}
+	case page <= 40:
+		base, jitter = 380, 150
+		if isSearch {
+			base = 500
+		}
+	default:
+		base, jitter = 600, 200
+		if isSearch {
+			base = 750
+		}
+	}
+	delay := time.Duration(base+rand.IntN(jitter)) * time.Millisecond
+	if page > 0 && page%20 == 0 {
+		delay += 1200 * time.Millisecond
+	}
+	return delay
+}
+
+func paceHistoryPage(ctx context.Context, page int, isSearch bool) error {
+	return kit.Sleep(ctx, paceHistoryDelay(page, isSearch))
+}
+
+func floodWaitFail(wait time.Duration) error {
+	return kit.Failf("触发 Telegram 频控（需等待 %ds），请稍后再试或减少单次条数", max(1, int(wait.Seconds())))
+}
+
 func (s *Service) readChatMessages(ctx context.Context, client *bot.Client, chatID string, beforeID, topicID, count, cutoff int) ([]sumMessage, string, error) {
 	input, err := client.ResolveTarget(ctx, chatID)
 	if err != nil {
@@ -484,28 +527,42 @@ func (s *Service) readChatMessages(ctx context.Context, client *bot.Client, chat
 	if title == "" {
 		title = chatID
 	}
+	if count <= 0 && cutoff <= 0 {
+		return nil, title, nil
+	}
 	linkID := bot.PeerID(peer)
 	var rows []sumMessage
 	offset := beforeID
-	scanned, limit := 0, min(sumMaxScan, count*3)
 	done := false
 	useReplies := topicID > 0
 	if _, isCh := input.(*tg.InputPeerChannel); !isCh {
 		useReplies = false
 	}
 
-	for !done && len(rows) < count && scanned < limit {
-		batch := min(100, limit-scanned)
+	page := 0
+	for !done && (count <= 0 || len(rows) < count) {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		if page > 0 {
+			if err := paceHistoryPage(ctx, page, false); err != nil {
+				return nil, "", err
+			}
+		}
+		page++
+		const batch = 100
 		var result tg.MessagesMessagesClass
 		if useReplies {
 			result, err = client.API().MessagesGetReplies(ctx, &tg.MessagesGetRepliesRequest{
 				Peer: input, MsgID: topicID, OffsetID: offset, Limit: batch,
 			})
 			if err != nil {
-				useReplies = false
-				result, err = client.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
-					Peer: input, OffsetID: offset, Limit: batch,
-				})
+				if _, flooded := bot.FloodWait(err); !flooded && ctx.Err() == nil {
+					useReplies = false
+					result, err = client.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+						Peer: input, OffsetID: offset, Limit: batch,
+					})
+				}
 			}
 		} else {
 			result, err = client.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
@@ -513,14 +570,23 @@ func (s *Service) readChatMessages(ctx context.Context, client *bot.Client, chat
 			})
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
+			if wait, flooded := bot.FloodWait(err); flooded {
+				if len(rows) > 0 {
+					break
+				}
+				return nil, "", floodWaitFail(wait)
+			}
 			return nil, "", err
 		}
 		messages, _ := client.Unpack(result)
 		if len(messages) == 0 {
 			break
 		}
+		prevOffset := offset
 		for _, item := range messages {
-			scanned++
 			if id := kit.MessageID(item); id > 0 && (offset == 0 || id < offset) {
 				offset = id
 			}
@@ -559,11 +625,11 @@ func (s *Service) readChatMessages(ctx context.Context, client *bot.Client, chat
 				URLs:     sumEntityURLs(message),
 				FileName: fileName,
 			})
-			if len(rows) >= count {
+			if count > 0 && len(rows) >= count {
 				break
 			}
 		}
-		if len(messages) < batch {
+		if offset == prevOffset {
 			break
 		}
 	}
@@ -612,13 +678,14 @@ func (s *Service) summarize(ctx context.Context, client *bot.Client, job sumJob)
 	if prompt == "" {
 		prompt = sumDefaultPrompt
 	}
+	minSec := max(cfg.Summary.DefaultTimeoutSec, min(600, 30+len(rows)/10))
 	output, err := s.Chat(ctx, ChatRequest{
 		Tag:             tag,
 		Text:            sumFormatMessages(rows),
 		SystemPrompt:    prompt,
 		MaxOutputTokens: 2000,
 		FallbackToChat:  true,
-		MinTimeout:      time.Duration(cfg.Summary.DefaultTimeoutSec) * time.Second,
+		MinTimeout:      time.Duration(minSec) * time.Second,
 	})
 	if err != nil {
 		return "", err

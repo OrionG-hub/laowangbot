@@ -22,6 +22,16 @@ const (
 	judgePrompt   = "你是公正又幽默的「群聊赛博判官」。请仔细审阅以下群聊争论上下文，理清各方立场与事实依据（必要时联网核查客观事实），按以下结构宣判（使用简洁 Markdown）：\n\n**⚖️ 争议焦点**\n一句话概括双方到底在吵什么。\n\n**🥊 各方主张与逻辑漏洞**\n- 逐一列出核心当事人的观点、合理之处和逻辑硬伤/偷换概念之处。\n\n**🔨 赛博判决书**\n给出明确的“责任划分”（例如 A 六成 / B 四成 或 各打五十大板），并附上一句金句判词。"
 )
 
+func cfgWithMessageBudget(cfg aiConfig, msgCount int) aiConfig {
+	if msgCount > 100 {
+		minSec := min(600, max(60, 30+msgCount/10))
+		if cfg.Timeout < minSec {
+			cfg.Timeout = minSec
+		}
+	}
+	return cfg
+}
+
 func (s *Service) handleProfile(ctx context.Context, inv *command.Invocation, roast bool) error {
 	cfg, err := s.read()
 	if err != nil {
@@ -43,26 +53,53 @@ func (s *Service) handleProfile(ctx context.Context, inv *command.Invocation, ro
 	if reply != nil && reply.Sender != nil {
 		targetPeer = reply.Sender
 		for _, tok := range tokens {
-			if n, nerr := strconv.Atoi(tok); nerr == nil {
+			if sumDigitsOnly.MatchString(tok) || (strings.HasPrefix(tok, "-") && sumNumericID.MatchString(tok)) {
+				n, nerr := strconv.Atoi(tok)
+				if nerr != nil || n <= 0 {
+					return kit.Fail("消息数量必须为正整数")
+				}
 				count = n
 			}
 		}
 	} else {
+		var numTokens []string
 		for _, tok := range tokens {
-			if n, nerr := strconv.Atoi(tok); nerr == nil {
-				count = n
+			if strings.HasPrefix(tok, "@") || (strings.HasPrefix(tok, "-") && sumNumericID.MatchString(tok)) {
+				input, rerr := inv.Client.ResolveTarget(ctx, tok)
+				if rerr != nil {
+					if strings.HasPrefix(tok, "-") && len(tok) < 7 {
+						return kit.Fail("消息数量必须为正整数")
+					}
+					continue
+				}
+				if p := peerOfInput(input, inv.Client.SelfID()); p != nil {
+					targetPeer = p
+				}
 				continue
 			}
-			if strings.HasPrefix(tok, "@") || sumNumericID.MatchString(tok) {
-				if input, rerr := inv.Client.ResolveTarget(ctx, tok); rerr == nil {
-					if p := peerOfInput(input, inv.Client.SelfID()); p != nil {
-						targetPeer = p
-					}
-				}
+			if sumDigitsOnly.MatchString(tok) {
+				numTokens = append(numTokens, tok)
 			}
 		}
+		if len(numTokens) >= 2 {
+			if input, rerr := inv.Client.ResolveTarget(ctx, numTokens[0]); rerr == nil {
+				if p := peerOfInput(input, inv.Client.SelfID()); p != nil {
+					targetPeer = p
+				}
+			}
+			n, nerr := strconv.Atoi(numTokens[len(numTokens)-1])
+			if nerr != nil || n <= 0 {
+				return kit.Fail("消息数量必须为正整数")
+			}
+			count = n
+		} else if len(numTokens) == 1 {
+			n, nerr := strconv.Atoi(numTokens[0])
+			if nerr != nil || n <= 0 {
+				return kit.Fail("消息数量必须为正整数")
+			}
+			count = n
+		}
 	}
-	count = kit.Clamp(count, 20, 200)
 	targetName := inv.Client.Peers().Title(targetPeer)
 	if targetName == "" {
 		targetName = bot.PeerID(targetPeer)
@@ -80,7 +117,7 @@ func (s *Service) handleProfile(ctx context.Context, inv *command.Invocation, ro
 	if err != nil {
 		return err
 	}
-	if len(msgs) < 3 {
+	if len(msgs) == 0 || (count >= 3 && len(msgs) < 3) {
 		return kit.Fail("在该群找到的发言太少（不足 3 条），没法分析")
 	}
 
@@ -102,7 +139,7 @@ func (s *Service) handleProfile(ctx context.Context, inv *command.Invocation, ro
 	preview := newLivePreview(ctx, inv, heading)
 	defer preview.cleanup(ctx)
 
-	answer, _, model, err := askWithFallback(ctx, cfg, sel, false, mod.Tag != "", userText, sysPrompt, chatOptions{}, preview.onDelta)
+	answer, _, model, err := askWithFallback(ctx, cfgWithMessageBudget(cfg, len(msgs)), sel, false, mod.Tag != "", userText, sysPrompt, chatOptions{}, preview.onDelta)
 	if err != nil {
 		return err
 	}
@@ -139,12 +176,26 @@ func fetchMemberMessages(ctx context.Context, client *bot.Client, chatPeer, targ
 		return true
 	}
 
-	// 超级群/频道且目标可寻址时优先走服务端 FromID 精准搜索
-	if _, isCh := chatInput.(*tg.InputPeerChannel); isCh {
+	// 群聊且目标可寻址时优先走服务端 FromID 精准搜索
+	searchedOK := false
+	var floodErr error
+	_, isCh := chatInput.(*tg.InputPeerChannel)
+	_, isChat := chatInput.(*tg.InputPeerChat)
+	if isCh || isChat {
 		if targetInput, terr := client.InputPeer(targetPeer); terr == nil {
 			offset := beforeID
+			page := 0
 			for len(lines) < count {
-				batch := min(100, count-len(lines))
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if page > 0 {
+					if err := paceHistoryPage(ctx, page, true); err != nil {
+						return nil, err
+					}
+				}
+				page++
+				const batch = 100
 				req := &tg.MessagesSearchRequest{
 					Peer:     chatInput,
 					Filter:   &tg.InputMessagesFilterEmpty{},
@@ -154,47 +205,76 @@ func fetchMemberMessages(ctx context.Context, client *bot.Client, chatPeer, targ
 				req.SetFromID(targetInput)
 				res, serr := client.API().MessagesSearch(ctx, req)
 				if serr != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if wait, flooded := bot.FloodWait(serr); flooded {
+						floodErr = floodWaitFail(wait)
+						searchedOK = true
+					}
 					break
 				}
+				searchedOK = true
 				items, _ := client.Unpack(res)
 				if len(items) == 0 {
 					break
 				}
+				prevOffset := offset
 				for _, item := range items {
 					if id := kit.MessageID(item); id > 0 && (offset == 0 || id < offset) {
 						offset = id
 					}
 					if msg, ok := item.(*tg.Message); ok && (beforeID == 0 || msg.ID < beforeID) {
 						formatLine(msg)
+						if len(lines) >= count {
+							break
+						}
 					}
 				}
-				if len(items) < batch {
+				if offset == prevOffset {
 					break
 				}
 			}
 		}
 	}
 
-	// 回退：扫描最近 600 条历史按发送者过滤
-	if len(lines) < 3 {
+	// 回退：扫描历史消息按发送者过滤
+	if !searchedOK {
 		lines = lines[:0]
 		offset := beforeID
-		scanned := 0
-		for len(lines) < count && scanned < 600 {
+		page := 0
+		emptyPages := 0
+		for len(lines) < count {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if page > 0 {
+				if err := paceHistoryPage(ctx, page, false); err != nil {
+					return nil, err
+				}
+			}
+			page++
 			res, herr := client.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
 				Peer:     chatInput,
 				OffsetID: offset,
 				Limit:    100,
 			})
 			if herr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if wait, flooded := bot.FloodWait(herr); flooded {
+					floodErr = floodWaitFail(wait)
+				}
 				break
 			}
 			items, _ := client.Unpack(res)
 			if len(items) == 0 {
 				break
 			}
+			prevOffset := offset
+			matchedInPage := 0
 			for _, item := range items {
-				scanned++
 				if id := kit.MessageID(item); id > 0 && (offset == 0 || id < offset) {
 					offset = id
 				}
@@ -211,18 +291,30 @@ func fetchMemberMessages(ctx context.Context, client *bot.Client, chatPeer, targ
 					from = chatPeer
 				}
 				if bot.PeerID(from) == targetID {
+					matchedInPage++
 					formatLine(msg)
 					if len(lines) >= count {
 						break
 					}
 				}
 			}
-			if len(items) < 100 {
+			if matchedInPage == 0 {
+				emptyPages++
+				if emptyPages >= 30 {
+					break
+				}
+			} else {
+				emptyPages = 0
+			}
+			if offset == prevOffset {
 				break
 			}
 		}
 	}
 
+	if floodErr != nil && len(lines) < 3 {
+		return nil, floodErr
+	}
 	slices.Reverse(lines)
 	return lines, nil
 }
@@ -318,12 +410,17 @@ func (s *Service) handleJudge(ctx context.Context, inv *command.Invocation) erro
 	}
 	mod := parseModifiers(cfg, questionText(inv, 1))
 	count := 40
+	explicitCount := false
 	note := strings.TrimSpace(mod.Text)
 	if note != "" {
 		first, rest := nextToken(note)
-		if sumDigitsOnly.MatchString(first) {
-			n, _ := strconv.Atoi(first)
-			count = kit.Clamp(n, 10, 120)
+		if sumDigitsOnly.MatchString(first) || (strings.HasPrefix(first, "-") && len(first) > 1 && sumDigitsOnly.MatchString(first[1:])) {
+			n, nerr := strconv.Atoi(first)
+			if nerr != nil || n <= 0 {
+				return kit.Fail("消息数量必须为正整数")
+			}
+			count = n
+			explicitCount = true
 			note = strings.TrimSpace(rest)
 		}
 	}
@@ -369,7 +466,9 @@ func (s *Service) handleJudge(ctx context.Context, inv *command.Invocation) erro
 		if len(chainLines) > 0 {
 			parts = append(parts, "核心回复链：\n"+strings.Join(chainLines, "\n"))
 		}
-		count = min(count, 35)
+		if !explicitCount {
+			count = min(count, 35)
+		}
 	}
 
 	rows, title, _ := s.readChatMessages(ctx, inv.Client, inv.Message.ChatID, inv.Message.ID, inv.Message.TopicID, count, 0)
@@ -398,7 +497,7 @@ func (s *Service) handleJudge(ctx context.Context, inv *command.Invocation) erro
 	if note != "" {
 		heading = "群聊断案：" + note
 	}
-	answer, sources, model, err := askWithFallback(ctx, cfg, sel, false, mod.Tag != "", strings.Join(parts, "\n\n"), sysPrompt, chatOptions{}, preview.onDelta)
+	answer, sources, model, err := askWithFallback(ctx, cfgWithMessageBudget(cfg, len(rows)), sel, false, mod.Tag != "", strings.Join(parts, "\n\n"), sysPrompt, chatOptions{}, preview.onDelta)
 	if err != nil {
 		return err
 	}

@@ -226,7 +226,11 @@ func sumParseAddOptions(rest []string) (sumAddOptions, error) {
 			enabled := value == "--spoiler"
 			options.spoiler = &enabled
 		case sumDigitsOnly.MatchString(value):
-			options.count, _ = strconv.Atoi(value)
+			n, err := strconv.Atoi(value)
+			if err != nil || n <= 0 {
+				return options, kit.Fail("消息数量必须为正整数")
+			}
+			options.count = n
 		default:
 			remark = append(remark, value)
 		}
@@ -407,7 +411,7 @@ func (s *Service) sumAdd(ctx context.Context, inv *command.Invocation) error {
 	if err != nil {
 		return err
 	}
-	if target == "" || interval == "" || options.count < 10 || options.count > sumMaxCount {
+	if target == "" || interval == "" || options.count <= 0 {
 		return kit.Fail("用法：ai sum add here|群组 2h 100")
 	}
 	spec, err := sumIntervalCron(interval)
