@@ -124,13 +124,16 @@ func deliverAnswer(ctx context.Context, inv *command.Invocation, pages []string,
 }
 
 func searchText(ctx context.Context, cfg aiConfig, text string, options chatOptions) (string, []aiSource, string, error) {
-	sel := cfg.selection("search")
+	return searchTextWithSelection(ctx, cfg, cfg.selection("search"), "请先用 ai model search 选择搜索模型", text, options)
+}
+
+func searchTextWithSelection(ctx context.Context, cfg aiConfig, sel aiSelection, missingMsg, text string, options chatOptions) (string, []aiSource, string, error) {
 	provider, ok := cfg.Configs[sel.Tag]
 	if !ok {
-		return "", nil, "", kit.Fail("请先用 ai model search 选择搜索模型")
+		return "", nil, "", kit.Fail(missingMsg)
 	}
 	kind := resolveProviderType(provider)
-	if kind == "doubao" || kind == "moonshot" {
+	if kind == "doubao" || kind == "moonshot" || kind == "anthropic" {
 		return "", nil, "", kit.Failf("当前 %s 提供商不支持 search 模式", kind)
 	}
 	if kind == "local-cliproxy" && strings.Contains(sel.Model, "gemini") {

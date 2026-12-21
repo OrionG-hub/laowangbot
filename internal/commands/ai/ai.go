@@ -734,8 +734,22 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 		answer, sources, model, err = searchText(ctx, cfg, userText, options)
 	} else {
 		sel := cfg.selection("chat")
-		model = sel.Model
-		answer, err = chatText(ctx, cfg, sel, userText, cfg.Prompt, options)
+		provider, ok := cfg.Configs[sel.Tag]
+		kind := ""
+		if ok {
+			kind = resolveProviderType(provider)
+		}
+		if ok && kind != "doubao" && kind != "moonshot" && kind != "anthropic" {
+			answer, sources, model, err = searchTextWithSelection(ctx, cfg, sel, "请先用 ai model chat 选择对话模型", userText, options)
+			if err != nil && kind != "gemini" && (statusOf(err) == 400 || statusOf(err) == 422) {
+				sources = nil
+				model = sel.Model
+				answer, err = chatText(ctx, cfg, sel, userText, cfg.Prompt, options)
+			}
+		} else {
+			model = sel.Model
+			answer, err = chatText(ctx, cfg, sel, userText, cfg.Prompt, options)
+		}
 	}
 	if err != nil {
 		return err
