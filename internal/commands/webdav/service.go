@@ -428,7 +428,9 @@ func (s *service) upload(ctx context.Context, r *request) error {
 			}
 			return err
 		}
-		results = append(results, result)
+		if !hasMedia {
+			results = append(results, result)
+		}
 		uploaded = uploaded || fresh
 	}
 	if err := r.edit(ctx, strings.Join(results, "\n\n")); err != nil {

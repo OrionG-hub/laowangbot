@@ -4,6 +4,7 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -11,7 +12,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/robfig/cron/v3"
 
 	"github.com/OrionG-hub/laowangbot/internal/app"
 	"github.com/OrionG-hub/laowangbot/internal/bot"
@@ -20,9 +24,8 @@ import (
 	"github.com/OrionG-hub/laowangbot/internal/store"
 )
 
-// AI 命令沿用 MiBox 的 ai 插件写的 JSON 结构（assets/ai/config.json）。
-// 导入时用 ConvertMiBox 把 MiBox 读取配置时才补上的默认值写进文件。
-// 对话、搜索、识图和翻译已经移植；图片和视频生成没有移植。
+// AI 命令沿用 MiBox 的 ai 插件写的 JSON 结构（assets/ai/config.json），
+// 并自动合并旧版 data/sum.json 与 data/t.json 的配置，统一管理模型、人设、摘要与语音嘴替。
 
 var (
 	// ReasoningValues 是思考强度的可选值。
@@ -84,21 +87,96 @@ type aiConfig struct {
 	VideoAudio                   bool                  `json:"videoAudio"`
 	VideoDuration                int                   `json:"videoDuration"`
 	Prompt                       string                `json:"prompt"`
+	ActivePersona                string                `json:"activePersona,omitempty"`
+	Personas                     map[string]aiPersona  `json:"personas,omitempty"`
+	Fallbacks                    []string              `json:"fallbacks,omitempty"`
+	AutoFallback                 bool                  `json:"autoFallback,omitempty"`
 	Collapse                     bool                  `json:"collapse"`
 	Timeout                      int                   `json:"timeout"`
 	TelegraphToken               string                `json:"telegraphToken"`
 	Telegraph                    aiTelegraph           `json:"telegraph"`
+	Summary                      aiSummaryConfig       `json:"summary,omitempty"`
+	TTS                          aiTTSConfig           `json:"tts,omitempty"`
+	SumMigrated                  bool                  `json:"sumMigrated,omitempty"`
+	TTSMigrated                  bool                  `json:"ttsMigrated,omitempty"`
+}
+
+type aiSummaryTask struct {
+	ID           string `json:"id"`
+	Cron         string `json:"cron"`
+	ChatID       string `json:"chatId"`
+	ChatDisplay  string `json:"chatDisplay,omitempty"`
+	Interval     string `json:"interval"`
+	MessageCount int    `json:"messageCount"`
+	TimeRange    int    `json:"timeRange,omitempty"`
+	PushTarget   string `json:"pushTarget,omitempty"`
+	AIProvider   string `json:"aiProvider,omitempty"`
+	AIPrompt     string `json:"aiPrompt,omitempty"`
+	UseSpoiler   bool   `json:"useSpoiler"`
+	CreatedAt    string `json:"createdAt"`
+	LastRunAt    string `json:"lastRunAt,omitempty"`
+	LastResult   string `json:"lastResult,omitempty"`
+	LastError    string `json:"lastError,omitempty"`
+	Disabled     bool   `json:"disabled,omitempty"`
+	Remark       string `json:"remark,omitempty"`
+}
+
+type aiSummaryConfig struct {
+	Seq               json.Number     `json:"seq,omitempty"`
+	Tasks             []aiSummaryTask `json:"tasks,omitempty"`
+	DefaultTag        string          `json:"defaultTag,omitempty"`
+	DefaultPrompt     string          `json:"defaultPrompt,omitempty"`
+	DefaultSpoiler    bool            `json:"defaultSpoiler,omitempty"`
+	DefaultTimeoutSec int             `json:"defaultTimeoutSec,omitempty"`
+	ReplyMode         bool            `json:"replyMode,omitempty"`
+	MaxOutputLength   int             `json:"maxOutputLength,omitempty"`
+	LinkPreview       bool            `json:"linkPreview,omitempty"`
+	DefaultPushTarget string          `json:"defaultPushTarget,omitempty"`
+}
+
+type aiTTSUser struct {
+	APIKey        string `json:"apiKey"`
+	DefaultRole   string `json:"defaultRole"`
+	DefaultRoleID string `json:"defaultRoleId"`
+}
+
+type aiTTSConfig struct {
+	APIKey       string               `json:"apiKey,omitempty"`
+	DefaultVoice string               `json:"defaultVoice,omitempty"`
+	DefaultID    string               `json:"defaultId,omitempty"`
+	VoiceMode    string               `json:"voiceMode,omitempty"` // ""|"auto"=跟随全局自动匹配，"fixed"=单独固定
+	Model        string               `json:"model,omitempty"`
+	Voices       map[string]string    `json:"voices,omitempty"`
+	Covers       map[string]string    `json:"covers,omitempty"`
+	LegacyUsers  map[string]aiTTSUser `json:"legacyUsers,omitempty"`
 }
 
 func aiDefaults() aiConfig {
-	return aiConfig{Configs: map[string]aiProvider{}, CurrentChatReasoningEffort: "auto", CurrentChatServiceTier: "auto",
+	return aiConfig{Configs: map[string]aiProvider{}, Personas: map[string]aiPersona{}, CurrentChatReasoningEffort: "auto", CurrentChatServiceTier: "auto",
 		CurrentSearchReasoningEffort: "auto", CurrentSearchServiceTier: "auto", ImagePreview: true, VideoPreview: true,
-		VideoDuration: 5, Collapse: true, Timeout: 30, Telegraph: aiTelegraph{Limit: 5}}
+		VideoDuration: 5, Collapse: true, Timeout: 30, Telegraph: aiTelegraph{Limit: 5},
+		Summary: aiSummaryConfig{Seq: "0", DefaultTimeoutSec: 60},
+		TTS:     aiTTSConfig{Voices: map[string]string{}, Covers: map[string]string{}}}
 }
 
 func (c *aiConfig) normalize() {
 	if c.Configs == nil {
 		c.Configs = map[string]aiProvider{}
+	}
+	if c.Personas == nil {
+		c.Personas = map[string]aiPersona{}
+	}
+	if c.Summary.Seq == "" {
+		c.Summary.Seq = "0"
+	}
+	if c.Summary.DefaultTimeoutSec <= 0 {
+		c.Summary.DefaultTimeoutSec = 60
+	}
+	if c.TTS.Voices == nil {
+		c.TTS.Voices = map[string]string{}
+	}
+	if c.TTS.Covers == nil {
+		c.TTS.Covers = map[string]string{}
 	}
 	for tag, provider := range c.Configs {
 		provider.Tag = tag
@@ -127,8 +205,14 @@ func (c *aiConfig) normalize() {
 }
 
 type Service struct {
-	a     *app.App
-	store *store.Store[aiConfig]
+	a          *app.App
+	store      *store.Store[aiConfig]
+	cron       *cron.Cron
+	sumMu      sync.Mutex
+	sumEntries map[string]cron.EntryID
+	sumRunning map[string]bool
+	sumClient  *bot.Client
+	sumJobCtx  context.Context
 }
 
 // shared 是 Register 建好的服务，.gt 和 .sum 借它来调用模型。
@@ -194,19 +278,22 @@ func (s *Service) translate(ctx context.Context, text, target string) (string, e
 
 func aiHelp(prefix string) string {
 	p := command.Escape(prefix)
-	return "<blockquote expandable><b>🤖 智能 AI 助手</b>\n\n<b>⚙️ API 配置:</b>\n• <code>" + p + "ai config add tag url key [type]</code> - 添加 API 配置\n• <code>" + p + "ai config del tag</code> - 删除 API 配置\n• <code>" + p +
-		"ai config list</code> - 查看配置\n• <code>" + p + "ai config set tag url|key|type|stream|responses value</code> - 修改已有配置的一项\n• <code>" + p + "ai config type tag openai-compatible|openai|gemini|anthropic|doubao|moonshot|local-cliproxy</code> - 设置 API 类型\n• <code>" + p + "ai config stream tag on|off</code> - 流式传输\n• <code>" + p +
-		"ai config responses tag on|off</code> - Responses 模式\n\n<b>🧠 模型设置:</b>\n• <code>" + p + "ai model</code> - 查看当前模型\n• <code>" + p + "ai model chat tag model</code> - 设置聊天模型\n• <code>" + p + "ai model search tag model</code> - 设置搜索模型（未设置时沿用聊天模型）\n• <code>" + p + "ai use [序号|tag]</code> - 按编号快速切换聊天模型\n• <code>" + p +
-		"ai reasoning chat|search auto|none|minimal|low|medium|high|xhigh</code>\n• <code>" + p + "ai service chat|search auto|default|priority|fast|flex</code>\n\n<b>💬 提问:</b>\n• <code>" + p + "ai 问题</code> - 向 AI 提问；回复一条消息时，那条消息作为上下文，其中的图片一并发送\n• <code>" + p +
-		"ai search 问题</code> - 联网搜索并回答\n\n<b>✍️ 输出设置:</b>\n• <code>" + p + "ai prompt</code> / <code>" + p + "ai prompt set 内容</code> / <code>" + p + "ai prompt del</code>\n• <code>" + p + "ai collapse [on|off]</code> - 消息折叠\n• <code>" + p + "ai timeout [秒数]</code>\n• <code>" + p +
-		"ai telegraph [on|off|limit 数量|del 序号|del all]</code>\n\nLite 版不支持 image / video 生成。</blockquote>\n\n<b>密钥配置：</b>涉及 API Key 的命令请在收藏夹中执行。"
+	return "<blockquote expandable><b>🤖 智能 AI 助手</b>\n\n<b>💬 对话与搜索:</b>\n• <code>" + p + "ai 问题</code> - 联网提问（自动回溯回复链/图片/文档/语音/网页链接）\n• <code>" + p + "ai @人设 问题</code> / <code>" + p + "ai -m tag 问题</code> - 单次指定人设或模型\n• <code>" + p + "ai search 问题</code> - 强制联网搜索\n• <code>" + p + "ai pk [tag1,tag2] 问题</code> - 多模型并排 PK\n\n<b>🎭 人设与语音嘴替（原 .t）:</b>\n• <code>" + p + "ai role</code> - 查看/切换预置人设（御姐/萝莉/正常/油腻大叔/毒舌/嘴臭等）\n• <code>" + p + "ai role add 名称 提示词</code> / <code>use 名称|off</code> / <code>voice 人设 音色</code>\n• <code>" + p + "ai t [人设|音色] [-v 音色] [补充指令]</code> - 智能结合上下文生成语音回复/回怼\n• <code>" + p + "ai t say [-v 音色] [文本]</code> - 原文朗读（不经 AI 改写）\n• <code>" + p + "ai t song 歌名 歌手 文本</code> - 带封面 MP3\n• <code>" + p + "ai t voice [页码|音色名|#序号|auto]</code>（或 <code>role</code>） / <code>bind 人设 音色</code> / <code>key 密钥</code> / <code>model [名]</code> / <code>fm 链接</code>\n\n<b>📊 群聊摘要与速问（原 .sum）:</b>\n• <code>" + p + "ai sum [数量|today]</code> - 摘要当前群（10-2000 条）\n• <code>" + p + "ai sum [数量|today] 问题</code> - 基于近期聊天记录速问\n• <code>" + p + "ai sum add here 2h 100</code> / <code>list</code> / <code>run ID</code> / <code>del ID</code> / <code>edit ID</code> / <code>set</code>\n\n<b>🎨 生图与改图:</b>\n• <code>" + p + "ai img 描述</code> - 文生图；回复图片或群友消息自动改图/二创头像\n• <code>" + p + "ai img preview [on|off]</code>\n\n<b>🎲 群聊整活与查证:</b>\n• <code>" + p + "ai profile [数量]</code>（<code>鉴定</code>） - 群友成分画像与 MBTI 盲猜\n• <code>" + p + "ai roast [数量]</code>（<code>锐评</code>） - 毒舌锐评群友\n• <code>" + p + "ai fact [内容]</code>（<code>查证</code>） - 暴论联网核查打假\n• <code>" + p + "ai judge [数量]</code>（<code>断案</code>） - 群聊赛博判官\n\n<b>⚙️ 模型与配置:</b>\n• <code>" + p + "ai config add tag url key [type]</code> / <code>list</code> / <code>set</code> / <code>del</code>\n• <code>" + p + "ai model chat|search|image tag model</code> / <code>use [序号|tag]</code>\n• <code>" + p + "ai fallback [auto|set tag1 tag2|off]</code> - 失败自动容灾回退\n• <code>" + p + "ai reasoning</code> / <code>service</code> / <code>prompt</code> / <code>collapse</code> / <code>timeout</code> / <code>telegraph</code></blockquote>\n\n<b>密钥配置：</b>涉及 API Key 的命令请在收藏夹中执行。旧版 <code>sum.json</code> / <code>t.json</code> 启动自动合并。"
 }
 
-// Register 注册 .ai。
+// Register 注册 .ai 及其内置定时摘要任务。
 func Register(a *app.App) *Service {
-	service := &Service{a: a, store: kit.NewStore(a, "ai.json", aiDefaults)}
+	service := &Service{
+		a:          a,
+		store:      kit.NewStore(a, "ai.json", aiDefaults),
+		cron:       cron.New(cron.WithParser(sumCronParser), cron.WithChain(cron.Recover(cron.DefaultLogger))),
+		sumEntries: map[string]cron.EntryID{},
+		sumRunning: map[string]bool{},
+	}
+	service.migrateLegacyData()
 	shared = service
-	a.Registry.Register(&command.Command{Name: "ai", Description: "AI 对话、搜索与配置", Usage: "[search] 问题 | config | model | ...", Help: aiHelp, Timeout: 15 * time.Minute,
+	a.Registry.AddJob(service.runSummaryJob)
+	a.Registry.Register(&command.Command{Name: "ai", Description: "AI 对话、搜索、生图、群聊摘要、语音嘴替与趣味工具", Usage: "[search|sum|t|img|pk|role|fact|judge|profile|roast] ...", Help: aiHelp, Timeout: 15 * time.Minute,
 		Handle: func(ctx context.Context, inv *command.Invocation) error {
 			err := service.handle(ctx, inv)
 			if err == nil || ctx.Err() != nil {
@@ -248,6 +335,11 @@ func modelStatus(cfg aiConfig) string {
 		"📚 search 模型: " + command.Code(orUnset(search.Model)),
 		"💭 search 思考强度: " + command.Code(cfg.CurrentSearchReasoningEffort),
 		"⚡ search 服务等级: " + command.Code(cfg.CurrentSearchServiceTier),
+		"🎨 image 配置: " + command.Code(orUnset(cfg.CurrentImageTag)),
+		"🖼️ image 模型: " + command.Code(orUnset(cfg.CurrentImageModel)),
+	}
+	if cfg.ActivePersona != "" {
+		rows = append(rows, "🎭 当前人设: "+command.Code(cfg.ActivePersona))
 	}
 	return "🤖 <b>当前 AI 配置:</b>\n\n" + strings.Join(rows, "\n")
 }
@@ -345,11 +437,11 @@ func (s *Service) handle(ctx context.Context, inv *command.Invocation) error {
 			return s.showStatus(ctx, inv, modelStatus)
 		}
 		mode, tag, model := strings.ToLower(inv.Arg(1)), inv.Arg(2), inv.Arg(3)
-		if mode == "image" || mode == "video" {
-			return kit.Fail("Lite 版不支持 image / video 生成")
+		if mode == "video" {
+			return kit.Fail("当前不支持 video 生成")
 		}
-		if (mode != "chat" && mode != "search") || tag == "" || model == "" {
-			return kit.Fail("用法：ai model chat|search tag model")
+		if (mode != "chat" && mode != "search" && mode != "image") || tag == "" || model == "" {
+			return kit.Fail("用法：ai model chat|search|image tag model")
 		}
 		if err := AssertAllowedModel(model); err != nil {
 			return err
@@ -359,10 +451,13 @@ func (s *Service) handle(ctx context.Context, inv *command.Invocation) error {
 			if !ok {
 				return kit.Fail("API 配置不存在")
 			}
-			if mode == "chat" {
+			switch mode {
+			case "chat":
 				cfg.CurrentChatTag, cfg.CurrentChatModel = tag, model
-			} else {
+			case "search":
 				cfg.CurrentSearchTag, cfg.CurrentSearchModel = tag, model
+			case "image":
+				cfg.CurrentImageTag, cfg.CurrentImageModel = tag, model
 			}
 			models := map[string]string{}
 			for key, value := range provider.Models {
@@ -419,8 +514,28 @@ func (s *Service) handle(ctx context.Context, inv *command.Invocation) error {
 			return err
 		}
 		return inv.Edit(ctx, kit.Feedback("success", sub+" 已设置为 "+value, ""))
-	case "image", "video":
-		return kit.Fail("Lite 版不支持 image / video 生成")
+	case "image", "img", "draw":
+		return s.handleImage(ctx, inv)
+	case "video":
+		return kit.Fail("当前不支持 video 生成")
+	case "role", "persona":
+		return s.handlePersona(ctx, inv)
+	case "fallback":
+		return s.handleFallback(ctx, inv)
+	case "pk":
+		return s.handlePK(ctx, inv)
+	case "sum":
+		return s.handleSum(ctx, inv)
+	case "t", "tts":
+		return s.handleTTS(ctx, inv)
+	case "profile", "鉴定":
+		return s.handleProfile(ctx, inv, false)
+	case "roast", "锐评":
+		return s.handleProfile(ctx, inv, true)
+	case "fact", "查证":
+		return s.handleFact(ctx, inv)
+	case "judge", "断案":
+		return s.handleJudge(ctx, inv)
 	case "prompt":
 		action := strings.ToLower(inv.Arg(1))
 		if action == "" {
@@ -631,14 +746,19 @@ func composeQuestion(own string, chain []string) (question, userText string) {
 }
 
 func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool) error {
+	cfg, err := s.read()
+	if err != nil {
+		return err
+	}
 	skip := 0
 	if search {
 		skip = 1
 	}
-	own := questionText(inv, skip)
+	rawOwn := questionText(inv, skip)
+	mod := parseModifiers(cfg, rawOwn)
+	own := mod.Text
 	reply, err := inv.Client.GetReply(ctx, inv.Message)
 	if err != nil {
-		// 自己输入了问题时，读不到回复的消息只是少了上下文，不算失败。
 		if own == "" {
 			return err
 		}
@@ -647,7 +767,7 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 	}
 
 	// 沿 reply_to 链向上回溯多轮（如：原图 -> 上一轮 AI 回答 -> 本轮追问），
-	// 让追问能继承更早的对话上下文与原始图片。
+	// 让追问能继承更早的对话上下文与原始图片/附件。
 	var chainMsgs []*bot.Message
 	var chainTexts []string
 	if reply != nil {
@@ -676,7 +796,6 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 			chainTexts = append(chainTexts, prev.Text)
 			cur = prev
 		}
-		// 反转为从最旧到最近，符合自然阅读顺序。
 		slices.Reverse(chainTexts)
 	}
 
@@ -702,7 +821,25 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 		}
 	}
 	images := mergeImages(imageSets...)
-	if question == "" && len(images.images) == 0 {
+
+	attachMsgs := append([]*bot.Message{inv.Message}, chainMsgs...)
+	atts := collectAttachments(ctx, inv.Client, attachMsgs...)
+
+	// 网页链接自动抓取正文（仅直接提问与被直接回复消息，带 SSRF 防护）。
+	var webSources []string
+	webSources = append(webSources, own)
+	if reply != nil {
+		webSources = append(webSources, reply.Text)
+	}
+	if webBlock := fetchURLContexts(ctx, webSources...); webBlock != "" {
+		userText = strings.TrimSpace(userText + "\n\n" + webBlock)
+	}
+	if atts.textBlock != "" {
+		userText = strings.TrimSpace(userText + "\n\n" + atts.textBlock)
+	}
+
+	hasMedia := len(images.images) > 0 || len(atts.pdfs) > 0 || len(atts.audios) > 0 || atts.textBlock != ""
+	if question == "" && !hasMedia {
 		if search {
 			return kit.Fail("请输入搜索问题或回复一条文字消息")
 		}
@@ -710,10 +847,6 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 	}
 	if kit.UTF16Len(question) > 100000 {
 		return kit.Fail("输入内容过长")
-	}
-	cfg, err := s.read()
-	if err != nil {
-		return err
 	}
 	if images.dropped {
 		if err := inv.Reply(ctx, "⚠️ 部分图片因数量或体积限制被忽略"); err != nil {
@@ -727,37 +860,57 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 	if err := inv.Edit(ctx, kit.Feedback("working", title, "")); err != nil {
 		return err
 	}
-	options := chatOptions{images: images.images}
-	var answer, model string
-	var sources []aiSource
+
+	mode := "chat"
 	if search {
-		answer, sources, model, err = searchText(ctx, cfg, userText, options)
-	} else {
-		sel := cfg.selection("chat")
-		provider, ok := cfg.Configs[sel.Tag]
-		kind := ""
-		if ok {
-			kind = resolveProviderType(provider)
-		}
-		if ok && kind != "doubao" && kind != "moonshot" && kind != "anthropic" {
-			answer, sources, model, err = searchTextWithSelection(ctx, cfg, sel, "请先用 ai model chat 选择对话模型", userText, options)
-			if err != nil && kind != "gemini" && (statusOf(err) == 400 || statusOf(err) == 422) {
-				sources = nil
-				model = sel.Model
-				answer, err = chatText(ctx, cfg, sel, userText, cfg.Prompt, options)
+		mode = "search"
+	}
+	baseSel := cfg.selection(mode)
+	sel, err := cfg.applySelectionOverride(baseSel, mod.Tag, mod.Model)
+	if err != nil {
+		return err
+	}
+	systemPrompt := cfg.effectiveSystemPrompt(mod.Persona)
+
+	options := chatOptions{images: images.images, pdfs: atts.pdfs, audios: atts.audios}
+	if len(atts.audios) > 0 {
+		if prov, ok := cfg.Configs[sel.Tag]; ok && resolveProviderType(prov) != "gemini" {
+			var transcripts []string
+			for _, audio := range atts.audios {
+				tr, trErr := transcribeAudio(ctx, cfg, sel, audio)
+				if trErr != nil {
+					return trErr
+				}
+				if strings.TrimSpace(tr) != "" {
+					transcripts = append(transcripts, strings.TrimSpace(tr))
+				}
 			}
-		} else {
-			model = sel.Model
-			answer, err = chatText(ctx, cfg, sel, userText, cfg.Prompt, options)
+			options.audios = nil
+			if len(transcripts) > 0 {
+				userText = strings.TrimSpace(userText + "\n\n[语音内容]:\n" + strings.Join(transcripts, "\n"))
+				if question == "" {
+					question = "语音消息"
+				}
+			}
+		} else if question == "" {
+			question = "语音消息"
 		}
 	}
+	if question == "" && len(atts.pdfs) > 0 {
+		question = "分析 PDF：" + atts.pdfs[0].Name
+	} else if question == "" && atts.textBlock != "" {
+		question = "分析附件内容"
+	}
+
+	preview := newLivePreview(ctx, inv, title)
+	defer preview.cleanup(ctx)
+
+	answer, sources, model, err := askWithFallback(ctx, cfg, sel, search, mod.Tag != "", userText, systemPrompt, options, preview.onDelta)
 	if err != nil {
 		return err
 	}
 	body := markdownToHTML(answer, cfg.Collapse) + sourcesHTML(sources)
 	formatted := "Q:\n" + command.Escape(question) + "\n\nA:\n" + body
-	// 有 Premium 时整个回答先发一条 Rich Message；超出它的上限、或者被拒收
-	//（比如 Premium 过期了）时退回下面的 HTML 分页和 Telegraph。
 	if inv.Client.CanSendRich() {
 		if blocks := answerRich(question, answer, sources, model, cfg.Collapse); bot.RichFits(blocks) {
 			err := deliverRich(ctx, inv, blocks, replyAnchor(inv.Message, reply))
@@ -823,8 +976,12 @@ func (s *Service) configure(ctx context.Context, inv *command.Invocation) error 
 			return value
 		}
 		search := cfg.selection("search")
+		imgLine := ""
+		if cfg.CurrentImageTag != "" || cfg.CurrentImageModel != "" {
+			imgLine = "\n生图: " + command.Code(or(cfg.CurrentImageTag)+" / "+or(cfg.CurrentImageModel))
+		}
 		return inv.Edit(ctx, "<b>AI 配置</b>\n"+strings.Join(rows, "\n")+"\n\n聊天: "+command.Code(or(cfg.CurrentChatTag)+" / "+or(cfg.CurrentChatModel))+
-			"\n搜索: "+command.Code(or(search.Tag)+" / "+or(search.Model))+"\n超时: "+command.Code(fmt.Sprintf("%ds · 折叠=%s", cfg.Timeout, kit.OnOffText(cfg.Collapse))))
+			"\n搜索: "+command.Code(or(search.Tag)+" / "+or(search.Model))+imgLine+"\n超时: "+command.Code(fmt.Sprintf("%ds · 折叠=%s", cfg.Timeout, kit.OnOffText(cfg.Collapse))))
 	case "add":
 		link, key, kind := inv.Arg(3), inv.Arg(4), strings.ToLower(inv.Arg(5))
 		if tag == "" || link == "" || key == "" {

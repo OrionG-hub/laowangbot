@@ -1,9 +1,10 @@
-package sum
+package ai
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"sort"
 	"strconv"
@@ -19,13 +20,54 @@ import (
 	"github.com/OrionG-hub/laowangbot/internal/commands/kit"
 )
 
-// sumCronParser 同时接受五字段（分 时 日 月 周）和六字段（秒 分 时 日 月 周）的
-// Cron，MiBox 生成的间隔任务就是六字段的，比如 0 */30 * * * *。
-var sumCronParser = cron.NewParser(cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+var (
+	sumCronParser      = cron.NewParser(cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+	sumIntervalPattern = regexp.MustCompile(`^(\d+)(m|h|d)$`)
+	sumSimpleInterval  = regexp.MustCompile(`(?i)^\d+[mhd]$`)
+	sumCronToken       = regexp.MustCompile(`^[\w*?,/\-#]+$`)
+	sumDowToken        = regexp.MustCompile(`(?i)^(?:[0-9*?,/#-]+|(?:SUN|MON|TUE|WED|THU|FRI|SAT)(?:[-,/#](?:SUN|MON|TUE|WED|THU|FRI|SAT|[0-7*]))*)$`)
+	sumDigits          = regexp.MustCompile(`\d+`)
+	sumQuotedToken     = regexp.MustCompile(`"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|(\S+)`)
+	sumEscapedQuote    = regexp.MustCompile(`\\(["'])`)
+	sumInviteLink      = regexp.MustCompile(`(?i)^(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)`)
+	sumPrivateLink     = regexp.MustCompile(`(?i)^(?:https?://)?t\.me/c/(\d+)`)
+	sumPublicLink      = regexp.MustCompile(`(?i)^(?:https?://)?t\.me/([A-Za-z0-9_]+)`)
+	sumNumericID       = regexp.MustCompile(`^-?\d+$`)
+)
 
-var sumIntervalPattern = regexp.MustCompile(`^(\d+)(m|h|d)$`)
+func (s *Service) runSummaryJob(ctx context.Context, client *bot.Client) {
+	s.sumMu.Lock()
+	s.sumClient = client
+	s.sumJobCtx = ctx
+	if s.sumEntries == nil {
+		s.sumEntries = map[string]cron.EntryID{}
+	}
+	if s.sumRunning == nil {
+		s.sumRunning = map[string]bool{}
+	}
+	s.sumMu.Unlock()
 
-// sumIntervalCron 把间隔换成 Cron：30m、2h、1d，或者原样接受五、六字段的 Cron。
+	cfg, err := s.read()
+	if err != nil {
+		if s.a != nil && s.a.Logger != nil {
+			s.a.Logger.Error("ai.sum_load_failed", slog.String("error", err.Error()))
+		}
+		return
+	}
+	for _, task := range cfg.Summary.Tasks {
+		if err := s.sumRegisterTask(task); err != nil {
+			if s.a != nil && s.a.Logger != nil {
+				s.a.Logger.Error("ai.sum_register_failed", slog.String("task", task.ID), slog.String("cron", task.Cron), slog.String("error", err.Error()))
+			}
+		}
+	}
+	if s.cron != nil {
+		s.cron.Start()
+		<-ctx.Done()
+		s.cron.Stop()
+	}
+}
+
 func sumIntervalCron(interval string) (string, error) {
 	if fields := strings.Fields(interval); len(fields) == 5 || len(fields) == 6 {
 		spec := strings.Join(fields, " ")
@@ -60,7 +102,6 @@ func sumIntervalCron(interval string) (string, error) {
 	return "0 0 * * *", nil
 }
 
-// sumNextRun 是按 spec 在 now 之后的下一次执行时间。
 func sumNextRun(spec string, now time.Time) (time.Time, bool) {
 	schedule, err := sumCronParser.Parse(spec)
 	if err != nil {
@@ -69,7 +110,6 @@ func sumNextRun(spec string, now time.Time) (time.Time, bool) {
 	return schedule.Next(now), true
 }
 
-// sumParseTime 读取 lastRunAt：新版存 RFC3339，旧版存毫秒时间戳。
 func sumParseTime(value string) (time.Time, bool) {
 	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
 		return parsed, true
@@ -82,17 +122,6 @@ func sumParseTime(value string) (time.Time, bool) {
 
 func sumFormatTime(value time.Time) string { return value.In(time.Local).Format("2006-01-02 15:04") }
 
-var (
-	sumSimpleInterval = regexp.MustCompile(`(?i)^\d+[mhd]$`)
-	sumCronToken      = regexp.MustCompile(`^[\w*?,/\-#]+$`)
-	sumDowToken       = regexp.MustCompile(`(?i)^(?:[0-9*?,/#-]+|(?:SUN|MON|TUE|WED|THU|FRI|SAT)(?:[-,/#](?:SUN|MON|TUE|WED|THU|FRI|SAT|[0-7*]))*)$`)
-	sumDigits         = regexp.MustCompile(`\d+`)
-	sumQuotedToken    = regexp.MustCompile(`"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|(\S+)`)
-	sumEscapedQuote   = regexp.MustCompile(`\\(["'])`)
-)
-
-// sumAddArguments 取 .sum add 之后的参数。命令第一行按引号重新切词，
-// 这样 "30 */2 * * *" 这样带空格的 Cron 能作为一个参数。
 func sumAddArguments(inv *command.Invocation) []string {
 	line, _, _ := strings.Cut(inv.Text, "\n")
 	line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), inv.Prefix))
@@ -106,11 +135,12 @@ func sumAddArguments(inv *command.Invocation) []string {
 		}
 		values = append(values, sumEscapedQuote.ReplaceAllString(value, "$1"))
 	}
-	if len(values) >= 2 && strings.EqualFold(values[1], "add") {
-		return values[2:]
+	// 命令形式：ai sum add ...
+	if len(values) >= 3 && strings.EqualFold(values[1], "sum") && strings.EqualFold(values[2], "add") {
+		return values[3:]
 	}
-	if len(inv.Args) > 1 {
-		return inv.Args[1:]
+	if len(inv.Args) > 2 {
+		return inv.Args[2:]
 	}
 	return nil
 }
@@ -131,8 +161,15 @@ func sumDayOfWeek(value string) bool {
 	return true
 }
 
-// sumAddSyntax 拆出目标、间隔和其余参数。间隔可以是 30m 这样的简写、带引号的 Cron，
-// 也可以是不带引号直接写开的五、六字段 Cron（六字段时最后一位必须像星期）。
+func sumAllCron(values []string) bool {
+	for _, value := range values {
+		if !sumCronLike(value) {
+			return false
+		}
+	}
+	return true
+}
+
 func sumAddSyntax(args []string) (target, interval string, rest []string) {
 	if len(args) == 0 {
 		return "", "", nil
@@ -157,16 +194,6 @@ func sumAddSyntax(args []string) (target, interval string, rest []string) {
 	return target, first, args[min(2, len(args)):]
 }
 
-func sumAllCron(values []string) bool {
-	for _, value := range values {
-		if !sumCronLike(value) {
-			return false
-		}
-	}
-	return true
-}
-
-// sumAddOptions 是 .sum add 间隔之后的可选参数。
 type sumAddOptions struct {
 	count     int
 	timeRange int
@@ -181,12 +208,12 @@ func sumParseAddOptions(rest []string) (sumAddOptions, error) {
 	for index := 0; index < len(rest); index++ {
 		value := rest[index]
 		switch {
-		case value == "--time" || value == "--provider":
+		case value == "--time" || value == "--provider" || value == "-m":
 			if index+1 >= len(rest) || rest[index+1] == "" {
 				return options, kit.Fail("请提供 " + value + " 的值")
 			}
 			index++
-			if value == "--provider" {
+			if value == "--provider" || value == "-m" {
 				options.provider = rest[index]
 				continue
 			}
@@ -198,7 +225,7 @@ func sumParseAddOptions(rest []string) (sumAddOptions, error) {
 		case value == "--spoiler" || value == "--no-spoiler":
 			enabled := value == "--spoiler"
 			options.spoiler = &enabled
-		case regexp.MustCompile(`^\d+$`).MatchString(value):
+		case sumDigitsOnly.MatchString(value):
 			options.count, _ = strconv.Atoi(value)
 		default:
 			remark = append(remark, value)
@@ -208,15 +235,6 @@ func sumParseAddOptions(rest []string) (sumAddOptions, error) {
 	return options, nil
 }
 
-var (
-	sumInviteLink  = regexp.MustCompile(`(?i)^(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)`)
-	sumPrivateLink = regexp.MustCompile(`(?i)^(?:https?://)?t\.me/c/(\d+)`)
-	sumPublicLink  = regexp.MustCompile(`(?i)^(?:https?://)?t\.me/([A-Za-z0-9_]+)`)
-	sumNumericID   = regexp.MustCompile(`^-?\d+$`)
-)
-
-// sumTargetKind 把用户写的目标规整成要解析的形式：here、带标记的数字 ID、@用户名，
-// 或邀请链接的 hash（invite 为真）。
 func sumTargetKind(target string) (normalized string, invite bool) {
 	switch {
 	case strings.EqualFold(target, "here"):
@@ -236,7 +254,6 @@ func sumTargetKind(target string) (normalized string, invite bool) {
 	return "@" + strings.TrimPrefix(target, "@"), false
 }
 
-// chatIDOf 是对话的带标记 ID。
 func chatIDOf(chat tg.ChatClass) (string, string, string) {
 	switch value := chat.(type) {
 	case *tg.Channel:
@@ -247,8 +264,6 @@ func chatIDOf(chat tg.ChatClass) (string, string, string) {
 	return "", "", ""
 }
 
-// joinInvite 通过邀请链接找到群组：已在群里就直接用；还没加入就先加入，
-// 和 MiBox 的做法一样（要读历史消息，本来就得是成员）。
 func joinInvite(ctx context.Context, client *bot.Client, hash string) (tg.ChatClass, error) {
 	invite, err := client.API().MessagesCheckChatInvite(ctx, hash)
 	if err != nil {
@@ -284,9 +299,7 @@ func joinInvite(ctx context.Context, client *bot.Client, hash string) (tg.ChatCl
 	return nil, kit.Fail("无法处理邀请链接")
 }
 
-// resolveChat 把 .sum add 的目标解析成要存下的 chatId 和显示名，同时确认它可以访问。
-// 公开群存 @用户名：以后每次都按用户名解析，不依赖本地记住的 access hash。
-func (s *sumService) resolveChat(ctx context.Context, inv *command.Invocation, target string) (string, string, error) {
+func (s *Service) sumResolveChat(ctx context.Context, inv *command.Invocation, target string) (string, string, error) {
 	client := inv.Client
 	normalized, invite := sumTargetKind(target)
 	if invite {
@@ -323,59 +336,142 @@ func sumDisplay(title, username string) string {
 	return display
 }
 
-// add 创建定时任务：.sum add 目标 间隔 [消息数] [--time 小时] [--provider 名称] [--spoiler|--no-spoiler] [备注]。
-func (s *sumService) add(ctx context.Context, inv *command.Invocation) error {
+func sumPushTarget(cfg aiConfig, task aiSummaryTask) string {
+	switch {
+	case task.PushTarget != "":
+		return task.PushTarget
+	case cfg.Summary.DefaultPushTarget != "":
+		return cfg.Summary.DefaultPushTarget
+	}
+	return "me"
+}
+
+func (s *Service) sumPush(ctx context.Context, client *bot.Client, task aiSummaryTask) error {
+	html, err := s.summarize(ctx, client, sumJob{
+		chatID:    task.ChatID,
+		count:     task.MessageCount,
+		timeRange: task.TimeRange,
+		provider:  task.AIProvider,
+		prompt:    task.AIPrompt,
+		spoiler:   task.UseSpoiler,
+	})
+	if err != nil {
+		return err
+	}
+	cfg, err := s.read()
+	if err != nil {
+		return err
+	}
+	target := sumPushTarget(cfg, task)
+	peer, err := client.ResolveTarget(ctx, target)
+	if err != nil {
+		return kit.Fail("无法定位推送目标：" + target)
+	}
+	for _, page := range command.HTMLPages(html, 3800) {
+		if err := s.sendSumPage(ctx, client, peer, page, bot.SendOptions{LinkPreview: cfg.Summary.LinkPreview}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sumErrorText(err error) string {
+	if text, ok := kit.IsUserError(err); ok {
+		return text
+	}
+	return command.Brief(err)
+}
+
+func sumDeleteTaskSlice(tasks []aiSummaryTask, id string) []aiSummaryTask {
+	kept := tasks[:0:0]
+	for _, task := range tasks {
+		if task.ID != id {
+			kept = append(kept, task)
+		}
+	}
+	return kept
+}
+
+func sumTaskIndex(cfg aiConfig, id string) int {
+	for index := range cfg.Summary.Tasks {
+		if cfg.Summary.Tasks[index].ID == id {
+			return index
+		}
+	}
+	return -1
+}
+
+func (s *Service) sumAdd(ctx context.Context, inv *command.Invocation) error {
 	target, interval, rest := sumAddSyntax(sumAddArguments(inv))
 	options, err := sumParseAddOptions(rest)
 	if err != nil {
 		return err
 	}
 	if target == "" || interval == "" || options.count < 10 || options.count > sumMaxCount {
-		return kit.Fail("用法：sum add here|群组 2h 100")
+		return kit.Fail("用法：ai sum add here|群组 2h 100")
 	}
 	spec, err := sumIntervalCron(interval)
 	if err != nil {
 		return err
 	}
-	db, err := s.read()
+	cfg, err := s.read()
 	if err != nil {
 		return err
 	}
-	if options.provider != "" && !providerKnown(db, options.provider) {
-		return kit.Fail("未找到 AI 配置：" + options.provider)
+	if options.provider != "" {
+		resolved, ok := cfg.resolveTagOrIndex(options.provider)
+		if !ok {
+			return kit.Fail("未找到 AI 配置：" + options.provider)
+		}
+		options.provider = resolved
 	}
-	chatID, display, err := s.resolveChat(ctx, inv, target)
+	chatID, display, err := s.sumResolveChat(ctx, inv, target)
 	if err != nil {
 		return err
 	}
-	spoiler := db.AIConfig.DefaultSpoiler
+	spoiler := cfg.Summary.DefaultSpoiler
 	if options.spoiler != nil {
 		spoiler = *options.spoiler
 	}
-	var task sumTask
+	var task aiSummaryTask
 	var previous json.Number
-	if err := s.update(func(db *sumDB) error {
-		previous = db.Seq
-		last, _ := strconv.ParseInt(string(db.Seq), 10, 64)
+	if err := s.update(func(c *aiConfig) error {
+		previous = c.Summary.Seq
+		last, _ := strconv.ParseInt(string(c.Summary.Seq), 10, 64)
 		id := strconv.FormatInt(last+1, 10)
-		task = sumTask{ID: id, Cron: spec, ChatID: chatID, ChatDisplay: display, Interval: interval, MessageCount: options.count,
-			TimeRange: options.timeRange, PushTarget: db.DefaultPushTarget, AIProvider: options.provider, UseSpoiler: spoiler,
-			CreatedAt: time.Now().UTC().Format(time.RFC3339), Remark: options.remark}
-		db.Seq = json.Number(id)
-		db.Tasks = append(db.Tasks, task)
+		task = aiSummaryTask{
+			ID:           id,
+			Cron:         spec,
+			ChatID:       chatID,
+			ChatDisplay:  display,
+			Interval:     interval,
+			MessageCount: options.count,
+			TimeRange:    options.timeRange,
+			PushTarget:   c.Summary.DefaultPushTarget,
+			AIProvider:   options.provider,
+			UseSpoiler:   spoiler,
+			CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+			Remark:       options.remark,
+		}
+		c.Summary.Seq = json.Number(id)
+		c.Summary.Tasks = append(c.Summary.Tasks, task)
 		return nil
 	}); err != nil {
 		return err
 	}
-	if err := s.register(task); err != nil {
-		_ = s.update(func(db *sumDB) error {
-			db.Tasks = slicesDeleteTask(db.Tasks, task.ID)
-			db.Seq = previous
+	if err := s.sumRegisterTask(task); err != nil {
+		_ = s.update(func(c *aiConfig) error {
+			c.Summary.Tasks = sumDeleteTaskSlice(c.Summary.Tasks, task.ID)
+			c.Summary.Seq = previous
 			return nil
 		})
 		return err
 	}
-	lines := []string{"✅ 已创建摘要任务 " + command.Code(task.ID), "群组：" + command.Escape(kit.OrDefault(display, chatID)), "间隔：" + command.Code(interval)}
+	lines := []string{
+		"✅ 已创建摘要任务 " + command.Code(task.ID),
+		"群组：" + command.Escape(kit.OrDefault(display, chatID)),
+		"间隔：" + command.Code(interval),
+	}
 	if task.TimeRange > 0 {
 		lines = append(lines, fmt.Sprintf("时间范围：过去 %d 小时（最多 %d 条）", task.TimeRange, task.MessageCount))
 	} else {
@@ -387,7 +483,7 @@ func (s *sumService) add(ctx context.Context, inv *command.Invocation) error {
 	if task.UseSpoiler {
 		lines = append(lines, "折叠：是")
 	}
-	lines = append(lines, "推送："+command.Code(pushTarget(db, task)))
+	lines = append(lines, "推送："+command.Code(sumPushTarget(cfg, task)))
 	if task.Remark != "" {
 		lines = append(lines, "备注："+command.Escape(task.Remark))
 	}
@@ -397,116 +493,103 @@ func (s *sumService) add(ctx context.Context, inv *command.Invocation) error {
 	return inv.Edit(ctx, strings.Join(lines, "\n"))
 }
 
-func slicesDeleteTask(tasks []sumTask, id string) []sumTask {
-	kept := tasks[:0:0]
-	for _, task := range tasks {
-		if task.ID != id {
-			kept = append(kept, task)
-		}
-	}
-	return kept
-}
-
-// register 把任务挂到调度器上。触发时按 ID 重新读取任务，这样 edit 改过的
-// 服务商、提示词、折叠设置在下一次执行时就生效。
-func (s *sumService) register(task sumTask) error {
-	if task.Disabled {
+func (s *Service) sumRegisterTask(task aiSummaryTask) error {
+	if task.Disabled || s.cron == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.entries[task.ID]; exists {
+	s.sumMu.Lock()
+	defer s.sumMu.Unlock()
+	if s.sumEntries == nil {
+		s.sumEntries = map[string]cron.EntryID{}
+	}
+	if _, exists := s.sumEntries[task.ID]; exists {
 		return nil
 	}
 	id := task.ID
-	entry, err := s.cron.AddFunc(task.Cron, func() { s.fire(id) })
+	entry, err := s.cron.AddFunc(task.Cron, func() { s.sumFireTask(id) })
 	if err != nil {
 		return kit.Fail("定时表达式无效")
 	}
-	s.entries[id] = entry
+	s.sumEntries[id] = entry
 	return nil
 }
 
-// fire 执行一次定时任务，并把结果或错误记进任务。
-func (s *sumService) fire(id string) {
-	s.mu.Lock()
-	client := s.client
-	parent := s.jobCtx
-	if s.running[id] || client == nil {
-		s.mu.Unlock()
+func (s *Service) sumUnregisterTask(id string) {
+	if s.cron == nil {
 		return
 	}
-	s.running[id] = true
-	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.running, id); s.mu.Unlock() }()
-	db, err := s.read()
+	s.sumMu.Lock()
+	defer s.sumMu.Unlock()
+	if entry, ok := s.sumEntries[id]; ok {
+		s.cron.Remove(entry)
+		delete(s.sumEntries, id)
+	}
+}
+
+func (s *Service) sumFireTask(id string) {
+	s.sumMu.Lock()
+	client := s.sumClient
+	parent := s.sumJobCtx
+	if s.sumRunning == nil {
+		s.sumRunning = map[string]bool{}
+	}
+	if s.sumRunning[id] || client == nil {
+		s.sumMu.Unlock()
+		return
+	}
+	s.sumRunning[id] = true
+	s.sumMu.Unlock()
+	defer func() {
+		s.sumMu.Lock()
+		delete(s.sumRunning, id)
+		s.sumMu.Unlock()
+	}()
+
+	cfg, err := s.read()
 	if err != nil {
-		s.a.Logger.Error("sum.scheduled_failed", "task", id, "error", err.Error())
 		return
 	}
-	var task *sumTask
-	for index := range db.Tasks {
-		if db.Tasks[index].ID == id {
-			task = &db.Tasks[index]
-		}
-	}
-	if task == nil || task.Disabled {
+	idx := sumTaskIndex(cfg, id)
+	if idx < 0 || cfg.Summary.Tasks[idx].Disabled {
 		return
 	}
+	task := cfg.Summary.Tasks[idx]
 	if parent == nil {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
 	defer cancel()
-	err = s.push(ctx, client, *task)
-	target := pushTarget(db, *task)
-	_ = s.update(func(db *sumDB) error {
-		for index := range db.Tasks {
-			if db.Tasks[index].ID != id {
+	err = s.sumPush(ctx, client, task)
+	target := sumPushTarget(cfg, task)
+	_ = s.update(func(c *aiConfig) error {
+		for index := range c.Summary.Tasks {
+			if c.Summary.Tasks[index].ID != id {
 				continue
 			}
-			db.Tasks[index].LastRunAt = time.Now().UTC().Format(time.RFC3339)
+			c.Summary.Tasks[index].LastRunAt = time.Now().UTC().Format(time.RFC3339)
 			if err != nil {
-				db.Tasks[index].LastError = sumErrorText(err)
+				c.Summary.Tasks[index].LastError = sumErrorText(err)
 			} else {
-				db.Tasks[index].LastResult, db.Tasks[index].LastError = "总结完成，已推送到 "+target, ""
+				c.Summary.Tasks[index].LastResult = "总结完成，已推送到 " + target
+				c.Summary.Tasks[index].LastError = ""
 			}
 		}
 		return nil
 	})
-	if err != nil {
-		s.a.Logger.Error("sum.scheduled_failed", "task", id, "error", err.Error())
+	if err != nil && s.a != nil && s.a.Logger != nil {
+		s.a.Logger.Error("ai.sum_scheduled_failed", "task", id, "error", err.Error())
 	}
 }
 
-func (s *sumService) unregister(id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if entry, ok := s.entries[id]; ok {
-		s.cron.Remove(entry)
-		delete(s.entries, id)
-	}
-}
-
-func sumTaskIndex(db sumDB, id string) int {
-	for index := range db.Tasks {
-		if db.Tasks[index].ID == id {
-			return index
-		}
-	}
-	return -1
-}
-
-// list 列出任务：间隔、范围、AI 配置、推送目标、下次和上次执行时间、结果和错误。
-func (s *sumService) list(ctx context.Context, inv *command.Invocation) error {
-	db, err := s.read()
+func (s *Service) sumList(ctx context.Context, inv *command.Invocation) error {
+	cfg, err := s.read()
 	if err != nil {
 		return err
 	}
-	if len(db.Tasks) == 0 {
+	if len(cfg.Summary.Tasks) == 0 {
 		return inv.Edit(ctx, "<b>摘要任务</b>\n暂无定时任务")
 	}
-	tasks := append([]sumTask(nil), db.Tasks...)
+	tasks := append([]aiSummaryTask(nil), cfg.Summary.Tasks...)
 	sort.SliceStable(tasks, func(a, b int) bool {
 		left, _ := strconv.Atoi(tasks[a].ID)
 		right, _ := strconv.Atoi(tasks[b].ID)
@@ -525,8 +608,8 @@ func (s *sumService) list(ctx context.Context, inv *command.Invocation) error {
 		switch {
 		case task.AIProvider != "":
 			lines = append(lines, "AI 配置："+command.Code(task.AIProvider))
-		case db.AIConfig.DefaultProvider != "":
-			lines = append(lines, "AI 配置：默认（"+command.Escape(db.AIConfig.DefaultProvider)+"）")
+		case cfg.Summary.DefaultTag != "":
+			lines = append(lines, "AI 配置：默认（"+command.Escape(cfg.Summary.DefaultTag)+"）")
 		default:
 			lines = append(lines, "AI 配置：默认（ai 聊天模型）")
 		}
@@ -536,7 +619,7 @@ func (s *sumService) list(ctx context.Context, inv *command.Invocation) error {
 		if task.UseSpoiler {
 			lines = append(lines, "折叠：是")
 		}
-		lines = append(lines, "推送："+command.Code(pushTarget(db, task)))
+		lines = append(lines, "推送："+command.Code(sumPushTarget(cfg, task)))
 		switch next, ok := sumNextRun(task.Cron, now); {
 		case task.Disabled:
 			lines = append(lines, "状态：⏹ 已停用")
@@ -561,61 +644,63 @@ func (s *sumService) list(ctx context.Context, inv *command.Invocation) error {
 	return kit.SendPages(ctx, inv, command.HTMLPages(strings.Join(blocks, "\n\n"), 3800))
 }
 
-// runNow 立即执行一个任务并推送。
-func (s *sumService) runNow(ctx context.Context, inv *command.Invocation) error {
-	db, err := s.read()
+func (s *Service) sumRunNow(ctx context.Context, inv *command.Invocation) error {
+	cfg, err := s.read()
 	if err != nil {
 		return err
 	}
-	index := sumTaskIndex(db, inv.Arg(1))
+	index := sumTaskIndex(cfg, inv.Arg(2))
 	if index < 0 {
 		return kit.Fail("摘要任务不存在")
 	}
-	task := db.Tasks[index]
-	s.mu.Lock()
-	if s.running == nil {
-		s.running = map[string]bool{}
+	task := cfg.Summary.Tasks[index]
+	s.sumMu.Lock()
+	if s.sumRunning == nil {
+		s.sumRunning = map[string]bool{}
 	}
-	if s.running[task.ID] {
-		s.mu.Unlock()
+	if s.sumRunning[task.ID] {
+		s.sumMu.Unlock()
 		return kit.Fail("该任务正在执行，请稍后再试")
 	}
-	s.running[task.ID] = true
-	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.running, task.ID); s.mu.Unlock() }()
+	s.sumRunning[task.ID] = true
+	s.sumMu.Unlock()
+	defer func() {
+		s.sumMu.Lock()
+		delete(s.sumRunning, task.ID)
+		s.sumMu.Unlock()
+	}()
 	if err := inv.EditText(ctx, "📝 正在生成摘要..."); err != nil {
 		return err
 	}
-	if err := s.push(ctx, inv.Client, task); err != nil {
+	if err := s.sumPush(ctx, inv.Client, task); err != nil {
 		return err
 	}
-	return inv.EditText(ctx, "✅ 摘要已推送到 "+pushTarget(db, task))
+	return inv.EditText(ctx, "✅ 摘要已推送到 "+sumPushTarget(cfg, task))
 }
 
-// toggle 处理 del、disable、enable。
-func (s *sumService) toggle(ctx context.Context, inv *command.Invocation, sub string) error {
-	id := inv.Arg(1)
-	db, err := s.read()
+func (s *Service) sumToggle(ctx context.Context, inv *command.Invocation, sub string) error {
+	id := inv.Arg(2)
+	cfg, err := s.read()
 	if err != nil {
 		return err
 	}
-	index := sumTaskIndex(db, id)
+	index := sumTaskIndex(cfg, id)
 	if index < 0 {
 		return kit.Fail("摘要任务不存在")
 	}
-	task := db.Tasks[index]
+	task := cfg.Summary.Tasks[index]
 	if sub != "enable" {
-		s.unregister(id)
+		s.sumUnregisterTask(id)
 	}
-	if err := s.update(func(db *sumDB) error {
-		for index := range db.Tasks {
-			if db.Tasks[index].ID != id {
+	if err := s.update(func(c *aiConfig) error {
+		for index := range c.Summary.Tasks {
+			if c.Summary.Tasks[index].ID != id {
 				continue
 			}
 			if sub == "del" || sub == "rm" {
-				db.Tasks = append(db.Tasks[:index], db.Tasks[index+1:]...)
+				c.Summary.Tasks = append(c.Summary.Tasks[:index], c.Summary.Tasks[index+1:]...)
 			} else {
-				db.Tasks[index].Disabled = sub == "disable"
+				c.Summary.Tasks[index].Disabled = sub == "disable"
 			}
 			break
 		}
@@ -625,27 +710,26 @@ func (s *sumService) toggle(ctx context.Context, inv *command.Invocation, sub st
 	}
 	if sub == "enable" {
 		task.Disabled = false
-		if err := s.register(task); err != nil {
+		if err := s.sumRegisterTask(task); err != nil {
 			return err
 		}
 	}
 	return inv.EditText(ctx, "✅ 摘要任务已更新")
 }
 
-// edit 修改任务：spoiler on|off、provider [名称]、prompt [内容]；名称和内容留空表示改回全局默认。
-func (s *sumService) edit(ctx context.Context, inv *command.Invocation) error {
-	id, property, value := inv.Arg(1), strings.ToLower(inv.Arg(2)), inv.Rest(3)
+func (s *Service) sumEdit(ctx context.Context, inv *command.Invocation) error {
+	id, property, value := inv.Arg(2), strings.ToLower(inv.Arg(3)), strings.TrimSpace(inv.Rest(4))
 	if id == "" || property == "" {
-		return kit.Fail("用法：sum edit ID spoiler on|off | provider [名称] | prompt [内容]")
+		return kit.Fail("用法：ai sum edit ID spoiler on|off | provider [tag] | prompt [内容]")
 	}
-	db, err := s.read()
+	cfg, err := s.read()
 	if err != nil {
 		return err
 	}
-	if sumTaskIndex(db, id) < 0 {
+	if sumTaskIndex(cfg, id) < 0 {
 		return kit.Fail("摘要任务不存在")
 	}
-	var mutate func(task *sumTask)
+	var mutate func(task *aiSummaryTask)
 	var message string
 	switch property {
 	case "spoiler":
@@ -660,31 +744,34 @@ func (s *sumService) edit(ctx context.Context, inv *command.Invocation) error {
 		default:
 			return kit.Fail("无效的值，请使用 on 或 off")
 		}
-		mutate = func(task *sumTask) { task.UseSpoiler = enabled }
+		mutate = func(task *aiSummaryTask) { task.UseSpoiler = enabled }
 	case "provider":
-		if value != "" && !providerKnown(db, value) {
-			return kit.Fail("未找到 AI 配置：" + value)
-		}
-		message = "已设置任务 " + id + " 的 AI 配置为 " + value
-		if value == "" {
+		if value != "" {
+			resolved, ok := cfg.resolveTagOrIndex(value)
+			if !ok {
+				return kit.Fail("未找到 AI 配置：" + value)
+			}
+			value = resolved
+			message = "已设置任务 " + id + " 的 AI 配置为 " + value
+		} else {
 			message = "已清空任务 " + id + " 的 AI 配置，将使用全局默认配置"
 		}
-		mutate = func(task *sumTask) { task.AIProvider = value }
+		mutate = func(task *aiSummaryTask) { task.AIProvider = value }
 	case "prompt":
 		message = "已设置任务 " + id + " 的提示词"
 		if value == "" {
 			message = "已清空任务 " + id + " 的提示词，将使用全局默认提示词"
 		}
-		mutate = func(task *sumTask) { task.AIPrompt = value }
+		mutate = func(task *aiSummaryTask) { task.AIPrompt = value }
 	default:
 		return kit.Fail("未知属性：" + property + "，支持 spoiler、provider、prompt")
 	}
-	if err := s.update(func(db *sumDB) error {
-		index := sumTaskIndex(*db, id)
+	if err := s.update(func(c *aiConfig) error {
+		index := sumTaskIndex(*c, id)
 		if index < 0 {
 			return kit.Fail("摘要任务不存在")
 		}
-		mutate(&db.Tasks[index])
+		mutate(&c.Summary.Tasks[index])
 		return nil
 	}); err != nil {
 		return err
@@ -692,36 +779,35 @@ func (s *sumService) edit(ctx context.Context, inv *command.Invocation) error {
 	return inv.EditText(ctx, "✅ "+message)
 }
 
-// reorder 按任务当前的顺序重新编号为 1..n，并重新挂到调度器上。
-func (s *sumService) reorder(ctx context.Context, inv *command.Invocation) error {
-	db, err := s.read()
+func (s *Service) sumReorder(ctx context.Context, inv *command.Invocation) error {
+	cfg, err := s.read()
 	if err != nil {
 		return err
 	}
-	if len(db.Tasks) == 0 {
+	if len(cfg.Summary.Tasks) == 0 {
 		return kit.Fail("暂无任务需要重排序")
 	}
-	for _, task := range db.Tasks {
-		s.unregister(task.ID)
+	for _, task := range cfg.Summary.Tasks {
+		s.sumUnregisterTask(task.ID)
 	}
 	var mapping []string
-	var tasks []sumTask
-	if err := s.update(func(db *sumDB) error {
+	var tasks []aiSummaryTask
+	if err := s.update(func(c *aiConfig) error {
 		mapping = mapping[:0]
-		for index := range db.Tasks {
+		for index := range c.Summary.Tasks {
 			next := strconv.Itoa(index + 1)
-			mapping = append(mapping, command.Escape(db.Tasks[index].ID)+" → "+next)
-			db.Tasks[index].ID = next
+			mapping = append(mapping, command.Escape(c.Summary.Tasks[index].ID)+" → "+next)
+			c.Summary.Tasks[index].ID = next
 		}
-		db.Seq = json.Number(strconv.Itoa(len(db.Tasks)))
-		tasks = append([]sumTask(nil), db.Tasks...)
+		c.Summary.Seq = json.Number(strconv.Itoa(len(c.Summary.Tasks)))
+		tasks = append([]aiSummaryTask(nil), c.Summary.Tasks...)
 		return nil
 	}); err != nil {
 		return err
 	}
 	for _, task := range tasks {
-		if err := s.register(task); err != nil {
-			inv.Log.Warn("sum.register_failed", "task", task.ID, "error", err.Error())
+		if err := s.sumRegisterTask(task); err != nil {
+			inv.Log.Warn("ai.sum_register_failed", "task", task.ID, "error", err.Error())
 		}
 	}
 	return inv.Edit(ctx, fmt.Sprintf("✅ 已重新排序 %d 个任务\n\n%s", len(tasks), strings.Join(mapping, ", ")))

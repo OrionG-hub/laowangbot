@@ -184,6 +184,8 @@ func Main(buildVersion string) {
 		for _, c := range probe.Registry.Commands() {
 			names[c.Name] = true
 		}
+		names["sum"] = true
+		names["t"] = true
 		report, err := migration.Run(migration.Options{Source: *migrateFrom, Destination: *root, Kind: *sourceKind, Builtins: names, Convert: commands.ImportMiBox})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "migration:", err)

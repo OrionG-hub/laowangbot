@@ -36,6 +36,8 @@ type aiImage struct {
 // chatOptions 是一次对话请求的附加内容。
 type chatOptions struct {
 	images          []aiImage
+	pdfs            []aiBinaryPart
+	audios          []aiBinaryPart
 	maxOutputTokens int
 }
 
@@ -242,6 +244,12 @@ func buildChatRequest(cfg aiConfig, sel aiSelection, text, systemPrompt string, 
 		for _, image := range options.images {
 			parts = append(parts, map[string]any{"inlineData": map[string]any{"data": base64.StdEncoding.EncodeToString(image.Data), "mimeType": image.MimeType}})
 		}
+		for _, pdf := range options.pdfs {
+			parts = append(parts, map[string]any{"inlineData": map[string]any{"data": base64.StdEncoding.EncodeToString(pdf.Data), "mimeType": "application/pdf"}})
+		}
+		for _, audio := range options.audios {
+			parts = append(parts, map[string]any{"inlineData": map[string]any{"data": base64.StdEncoding.EncodeToString(audio.Data), "mimeType": audio.MimeType}})
+		}
 		body["contents"] = []any{map[string]any{"role": "user", "parts": parts}}
 		if system != "" {
 			body["systemInstruction"] = map[string]any{"role": "system", "parts": []any{map[string]any{"text": system}}}
@@ -267,6 +275,9 @@ func buildChatRequest(cfg aiConfig, sel aiSelection, text, systemPrompt string, 
 		for _, image := range options.images {
 			content = append(content, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": image.MimeType, "data": base64.StdEncoding.EncodeToString(image.Data)}})
 		}
+		for _, pdf := range options.pdfs {
+			content = append(content, map[string]any{"type": "document", "source": map[string]any{"type": "base64", "media_type": "application/pdf", "data": base64.StdEncoding.EncodeToString(pdf.Data)}})
+		}
 		maxTokens := options.maxOutputTokens
 		if maxTokens <= 0 {
 			maxTokens = 4096
@@ -279,13 +290,20 @@ func buildChatRequest(cfg aiConfig, sel aiSelection, text, systemPrompt string, 
 	default:
 		if provider.Responses {
 			switch {
-			case len(options.images) > 0:
+			case len(options.images) > 0 || len(options.pdfs) > 0:
 				content := []any{}
 				if trimmed != "" {
 					content = append(content, map[string]any{"type": "input_text", "text": trimmed})
 				}
 				for _, image := range options.images {
 					content = append(content, map[string]any{"type": "input_image", "image_url": dataURL(image)})
+				}
+				for _, pdf := range options.pdfs {
+					name := pdf.Name
+					if name == "" {
+						name = "document.pdf"
+					}
+					content = append(content, map[string]any{"type": "input_file", "filename": name, "file_data": "data:application/pdf;base64," + base64.StdEncoding.EncodeToString(pdf.Data)})
 				}
 				body["input"] = []any{map[string]any{"role": "user", "content": content}}
 			case trimmed != "":
@@ -308,14 +326,27 @@ func buildChatRequest(cfg aiConfig, sel aiSelection, text, systemPrompt string, 
 			if system != "" {
 				messages = append(messages, map[string]any{"role": "system", "content": system})
 			}
-			var content any = trimmed
+			effectiveText := text
 			if trimmed == "" {
-				content = text
+				effectiveText = text
 			}
+			if len(options.pdfs) > 0 {
+				var pdfNotes []string
+				for _, pdf := range options.pdfs {
+					extracted := extractPDFTextFallback(pdf.Data)
+					if extracted != "" {
+						pdfNotes = append(pdfNotes, "[PDF: "+pdf.Name+"]\n"+extracted)
+					} else {
+						pdfNotes = append(pdfNotes, "[PDF: "+pdf.Name+"（未能提取纯文本，可能为扫描件）]")
+					}
+				}
+				effectiveText = strings.TrimSpace(effectiveText + "\n\n" + strings.Join(pdfNotes, "\n\n"))
+			}
+			var content any = strings.TrimSpace(effectiveText)
 			if len(options.images) > 0 {
 				parts := []any{}
-				if trimmed != "" {
-					parts = append(parts, map[string]any{"type": "text", "text": text})
+				if strings.TrimSpace(effectiveText) != "" {
+					parts = append(parts, map[string]any{"type": "text", "text": effectiveText})
 				}
 				for _, image := range options.images {
 					parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": dataURL(image)}})

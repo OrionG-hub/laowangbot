@@ -88,8 +88,8 @@ Default prefixes are `.`, `。`, `$`, and `，`; migration preserves custom pref
 | Operations | `ping` `status` `memory` `sysinfo` `version` / `ver` `help` / `h` `update` `restart` `log` `bf` |
 | Configuration / plugins | `prefix` `alias` `privacy` `tpm` |
 | Utilities | `calc` `rate` `tr` `gt` `whois` `ip` `bin` `ids` `dc` `speedtest` / `st` |
-| AI | `ai` `sum` |
-| Messages / media | `yvlu` `eatgif` `eat` `eat2` `sticker` `t` `ts` `tk` `re` `save` `dme` `da` `dav` |
+| AI | `ai` |
+| Messages / media | `yvlu` `eatgif` `eat` `eat2` `sticker` `re` `save` `dme` `da` `dav` |
 | Moderation | `ban` `unban` `kick` `mute` `unmute` `sb` `unsb` `refresh` `aban` |
 | Account / delegation | `acn` / `autochangename` `sudo` `sure` |
 

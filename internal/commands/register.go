@@ -31,9 +31,7 @@ import (
 	"github.com/OrionG-hub/laowangbot/internal/commands/speedtest"
 	"github.com/OrionG-hub/laowangbot/internal/commands/sticker"
 	"github.com/OrionG-hub/laowangbot/internal/commands/sudo"
-	"github.com/OrionG-hub/laowangbot/internal/commands/sum"
 	"github.com/OrionG-hub/laowangbot/internal/commands/tr"
-	"github.com/OrionG-hub/laowangbot/internal/commands/tts"
 	"github.com/OrionG-hub/laowangbot/internal/commands/update"
 	"github.com/OrionG-hub/laowangbot/internal/commands/webdav"
 	"github.com/OrionG-hub/laowangbot/internal/commands/whois"
@@ -61,7 +59,6 @@ func RegisterAll(a *app.App) {
 	ip.Register(a)
 	bin.Register(a)
 	ids.Register(a)
-	sum.Register(a)
 	re.Register(a)
 	dme.Register(a)
 	da.Register(a)
@@ -71,7 +68,6 @@ func RegisterAll(a *app.App) {
 	yvlu.Register(a)
 	eatgif.Register(a)
 	sticker.Register(a)
-	tts.Register(a)
 	privacy.Register(a)
 	prefix.Register(a)
 	alias.Register(a)

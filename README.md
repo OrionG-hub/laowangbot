@@ -52,8 +52,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/OrionG-hub/laowangbot/master
 | 运行维护 | `ping` `status` `memory` `sysinfo` `version` / `ver` `help` / `h` `update` `restart` `log` `bf` |
 | 配置与插件 | `prefix` `alias` `privacy` `tpm` |
 | 查询工具 | `calc` `rate` `tr` `gt` `whois` `ip` `bin` `ids` `dc` `speedtest` / `st` |
-| AI | `ai` `sum` |
-| 消息与媒体 | `yvlu` `eatgif` `eat` `eat2` `sticker` `t` `ts` `tk` `re` `save` `dme` `da` `dav` |
+| AI | `ai` |
+| 消息与媒体 | `yvlu` `eatgif` `eat` `eat2` `sticker` `re` `save` `dme` `da` `dav` |
 | 群管理 | `ban` `unban` `kick` `mute` `unmute` `sb` `unsb` `refresh` `aban` |
 | 账号与授权 | `acn` / `autochangename` `sudo` `sure` |
 

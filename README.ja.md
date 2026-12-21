@@ -88,8 +88,8 @@ bash scripts/install.sh --binary "$PWD/laowangbot" \
 | 運用 | `ping` `status` `memory` `sysinfo` `version` / `ver` `help` / `h` `update` `restart` `log` `bf` |
 | 設定・プラグイン | `prefix` `alias` `privacy` `tpm` |
 | 検索・ツール | `calc` `rate` `tr` `gt` `whois` `ip` `bin` `ids` `dc` `speedtest` / `st` |
-| AI | `ai` `sum` |
-| メッセージ・メディア | `yvlu` `eatgif` `eat` `eat2` `sticker` `t` `ts` `tk` `re` `save` `dme` `da` `dav` |
+| AI | `ai` |
+| メッセージ・メディア | `yvlu` `eatgif` `eat` `eat2` `sticker` `re` `save` `dme` `da` `dav` |
 | グループ管理 | `ban` `unban` `kick` `mute` `unmute` `sb` `unsb` `refresh` `aban` |
 | アカウント・権限 | `acn` / `autochangename` `sudo` `sure` |
 

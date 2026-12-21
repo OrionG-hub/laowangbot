@@ -98,28 +98,52 @@ func (s *Service) Chat(ctx context.Context, request ChatRequest) (string, error)
 	if seconds := int(request.MinTimeout / time.Second); seconds > cfg.Timeout {
 		cfg.Timeout = seconds
 	}
-	sel := aiSelection{Tag: tag, Model: model, Reasoning: cfg.CurrentChatReasoningEffort, Tier: cfg.CurrentChatServiceTier}
 	system := request.SystemPrompt
 	if system == "" {
 		system = cfg.Prompt
 	}
 	options := chatOptions{maxOutputTokens: request.MaxOutputTokens}
-	text, err := chatText(ctx, cfg, sel, request.Text, system, options)
-	if err == nil || !request.FallbackToChat || !cfg.Configs[tag].Responses {
+	callOne := func(useTag, useModel string) (string, error) {
+		sSel := aiSelection{Tag: useTag, Model: useModel, Reasoning: cfg.CurrentChatReasoningEffort, Tier: cfg.CurrentChatServiceTier}
+		text, err := chatText(ctx, cfg, sSel, request.Text, system, options)
+		if err == nil || !request.FallbackToChat || !cfg.Configs[useTag].Responses {
+			return text, err
+		}
+		if status := statusOf(err); status != 400 && status != 404 {
+			return "", err
+		}
+		localCfg := cfg
+		provider := cfg.Configs[useTag]
+		provider.Responses = false
+		configs := make(map[string]aiProvider, len(cfg.Configs))
+		for key, value := range cfg.Configs {
+			configs[key] = value
+		}
+		configs[useTag] = provider
+		localCfg.Configs = configs
+		return chatText(ctx, localCfg, sSel, request.Text, system, options)
+	}
+
+	text, err := callOne(tag, model)
+	if err == nil || request.Tag != "" || !isRetriableAIError(err) {
 		return text, err
 	}
-	if status := statusOf(err); status != 400 && status != 404 {
-		return "", err
+	lastErr := err
+	for _, fbTag := range cfg.fallbackCandidates(tag) {
+		fbModel := cfg.Configs[fbTag].Models["chat"]
+		if fbModel == "" {
+			continue
+		}
+		ans, fbErr := callOne(fbTag, fbModel)
+		if fbErr == nil {
+			return ans, nil
+		}
+		lastErr = fbErr
+		if !isRetriableAIError(fbErr) {
+			break
+		}
 	}
-	provider := cfg.Configs[tag]
-	provider.Responses = false
-	configs := make(map[string]aiProvider, len(cfg.Configs))
-	for key, value := range cfg.Configs {
-		configs[key] = value
-	}
-	configs[tag] = provider
-	cfg.Configs = configs
-	return chatText(ctx, cfg, sel, request.Text, system, options)
+	return "", lastErr
 }
 
 // ConvertMiBox 把 MiBox 的 assets/ai/config.json 转成 data/ai.json。

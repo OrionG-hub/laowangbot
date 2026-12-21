@@ -128,13 +128,17 @@ func searchText(ctx context.Context, cfg aiConfig, text string, options chatOpti
 }
 
 func searchTextWithSelection(ctx context.Context, cfg aiConfig, sel aiSelection, missingMsg, text string, options chatOptions) (string, []aiSource, string, error) {
+	return searchTextWithPrompt(ctx, cfg, sel, missingMsg, text, cfg.Prompt, options, nil)
+}
+
+func prepareSearchRequest(cfg aiConfig, sel aiSelection, missingMsg, text, systemPrompt string, options chatOptions) (*aiRequest, aiProvider, error) {
 	provider, ok := cfg.Configs[sel.Tag]
 	if !ok {
-		return "", nil, "", kit.Fail(missingMsg)
+		return nil, aiProvider{}, kit.Fail(missingMsg)
 	}
 	kind := resolveProviderType(provider)
 	if kind == "doubao" || kind == "moonshot" || kind == "anthropic" {
-		return "", nil, "", kit.Failf("当前 %s 提供商不支持 search 模式", kind)
+		return nil, aiProvider{}, kit.Failf("当前 %s 提供商不支持 search 模式", kind)
 	}
 	if kind == "local-cliproxy" && strings.Contains(sel.Model, "gemini") {
 		if parsed, err := url.Parse(provider.URL); err == nil {
@@ -151,9 +155,9 @@ func searchTextWithSelection(ctx context.Context, cfg aiConfig, sel aiSelection,
 			cfg.Configs = configs
 		}
 	}
-	request, err := buildChatRequest(cfg, sel, text, cfg.Prompt, options)
+	request, err := buildChatRequest(cfg, sel, text, systemPrompt, options)
 	if err != nil {
-		return "", nil, "", err
+		return nil, aiProvider{}, err
 	}
 	switch {
 	case request.Format == formatGemini:
@@ -165,14 +169,10 @@ func searchTextWithSelection(ctx context.Context, cfg aiConfig, sel aiSelection,
 		request.Body["tools"] = []any{map[string]any{"type": "web_search", "web_search": map[string]any{"searchContextSize": "high"}}}
 		request.Body["web_search_options"] = map[string]any{"search_context_size": "high"}
 	}
-	raw, err := aiCall(ctx, request)
-	if err != nil {
-		return "", nil, "", err
-	}
-	output, err := parseChatText(raw, request.Format, provider.Key)
-	if err != nil {
-		return "", nil, "", err
-	}
+	return request, provider, nil
+}
+
+func extractSourcesFromPayloads(payloads []map[string]any, format string) []aiSource {
 	var sources []aiSource
 	seen := map[string]bool{}
 	add := func(link, title any) {
@@ -183,12 +183,8 @@ func searchTextWithSelection(ctx context.Context, cfg aiConfig, sel aiSelection,
 		seen[text] = true
 		sources = append(sources, aiSource{URL: text, Title: StringOf(title)})
 	}
-	payloads, err := Payloads(raw)
-	if err != nil {
-		return output, nil, sel.Model, nil
-	}
 	for _, payload := range payloads {
-		if request.Format == formatGemini {
+		if format == formatGemini {
 			candidate := ObjectOf(FirstOf(ListOf(geminiRoot(payload)["candidates"])))
 			metadata := ObjectOf(candidate["groundingMetadata"])
 			if len(metadata) == 0 {
@@ -242,7 +238,34 @@ func searchTextWithSelection(ctx context.Context, cfg aiConfig, sel aiSelection,
 			add(ObjectOf(annotation)["url"], ObjectOf(annotation)["title"])
 		}
 	}
-	return output, sources, sel.Model, nil
+	return sources
+}
+
+func searchTextWithPrompt(ctx context.Context, cfg aiConfig, sel aiSelection, missingMsg, text, systemPrompt string, options chatOptions, onDelta func(string)) (string, []aiSource, string, error) {
+	request, provider, err := prepareSearchRequest(cfg, sel, missingMsg, text, systemPrompt, options)
+	if err != nil {
+		return "", nil, "", err
+	}
+	if onDelta != nil && provider.Stream {
+		output, sources, err := aiCallStream(ctx, request, onDelta)
+		if err != nil {
+			return "", nil, "", err
+		}
+		return output, sources, sel.Model, nil
+	}
+	raw, err := aiCall(ctx, request)
+	if err != nil {
+		return "", nil, "", err
+	}
+	output, err := parseChatText(raw, request.Format, provider.Key)
+	if err != nil {
+		return "", nil, "", err
+	}
+	payloads, err := Payloads(raw)
+	if err != nil {
+		return output, nil, sel.Model, nil
+	}
+	return output, extractSourcesFromPayloads(payloads, request.Format), sel.Model, nil
 }
 
 func (s *Service) telegraphPost(ctx context.Context, cfg aiConfig, method string, body any) (map[string]any, error) {

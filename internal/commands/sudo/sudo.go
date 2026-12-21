@@ -49,16 +49,13 @@ var delegable = map[string][]string{
 	"eatgif":    {"clear", "cache"},
 	"eat":       {"set"},
 	"eat2":      {"set"},
-	"ai":        {"config", "model", "reasoning", "service", "prompt", "collapse", "timeout", "telegraph"},
-	"sum":       nil,
+	"ai":        {"config", "model", "use", "reasoning", "service", "prompt", "role", "persona", "collapse", "timeout", "telegraph", "fallback", "t", "tts"},
 	"ban":       nil, "unban": nil, "kick": nil, "mute": nil, "unmute": nil,
 }
 
 // delegableUse 是子命令多、以后还会加的命令：不列「不能借的」，只列能借的用法，
 // 其余一律只限本人，新加的子命令默认也借不出去。
 var delegableUse = map[string]func(first string) bool{
-	// .sum 或 .sum 数量：总结当前群。任务、配置、调试都只限本人。
-	"sum": func(first string) bool { return first == "" || isNumber(first) },
 	// .speedtest、.speedtest 服务器编号、.speedtest list：测一次速、看服务器列表。
 	"speedtest": speedtestUse,
 	"st":        speedtestUse,
@@ -89,6 +86,17 @@ func delegationAllowed(route command.Route) bool {
 	}
 	if use, ok := delegableUse[route.Command]; ok {
 		return use(first)
+	}
+	if route.Command == "ai" && first == "sum" {
+		if len(route.Args) < 2 {
+			return true
+		}
+		second := strings.ToLower(route.Args[1])
+		switch second {
+		case "add", "list", "ls", "run", "now", "del", "rm", "enable", "disable", "edit", "reorder", "sort", "debug", "set":
+			return false
+		}
+		return true
 	}
 	return first == "" || !slices.Contains(ownerOnly, first)
 }
