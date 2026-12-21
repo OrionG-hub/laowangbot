@@ -178,7 +178,7 @@ type voiceKeywordRule struct {
 
 var voiceKeywordRules = []voiceKeywordRule{
 	{Keywords: []string{"萝莉", "猫娘", "萌妹", "小女孩", "妹妹"}, Voice: "可莉"},
-	{Keywords: []string{"御姐", "女王", "熟女", "大姐姐"}, Voice: "御姐"},
+	{Keywords: []string{"御姐", "女王", "熟女", "大姐姐"}, Voice: "御女茉莉"},
 	{Keywords: []string{"绿茶", "茶艺", "甜妹", "女友", "软妹"}, Voice: "温柔动听女声"},
 	{Keywords: []string{"学姐", "女大", "少女"}, Voice: "女大学生"},
 	{Keywords: []string{"主播", "客服"}, Voice: "甜美女主播"},
@@ -215,6 +215,9 @@ func autoMatchVoice(personaName, prompt string, voices map[string]string) (name,
 		return names[i] < names[j]
 	})
 	for _, vName := range names {
+		if vName == "御姐" {
+			continue
+		}
 		if utf8.RuneCountInString(vName) >= 2 && strings.Contains(text, strings.ToLower(vName)) {
 			return vName, voices[vName], true
 		}
