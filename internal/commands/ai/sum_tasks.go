@@ -673,7 +673,7 @@ func (s *Service) sumRunNow(ctx context.Context, inv *command.Invocation) error 
 		delete(s.sumRunning, task.ID)
 		s.sumMu.Unlock()
 	}()
-	if err := inv.EditText(ctx, "📝 正在生成摘要..."); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 	if err := s.sumPush(ctx, inv.Client, task); err != nil {

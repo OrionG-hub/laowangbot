@@ -105,11 +105,7 @@ func (s *Service) handleProfile(ctx context.Context, inv *command.Invocation, ro
 		targetName = bot.PeerID(targetPeer)
 	}
 
-	title := "🔍 正在鉴定 " + targetName + " 的成分…"
-	if roast {
-		title = "🔥 正在锐评 " + targetName + "…"
-	}
-	if err := inv.EditText(ctx, title); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 
@@ -136,7 +132,7 @@ func (s *Service) handleProfile(ctx context.Context, inv *command.Invocation, ro
 	}
 
 	userText := fmt.Sprintf("目标群友：%s\n样本数量：最近 %d 条发言\n\n发言记录：\n%s", targetName, len(msgs), strings.Join(msgs, "\n"))
-	preview := newLivePreview(ctx, inv, heading)
+	preview := newLivePreview(ctx, inv, aiWorkingText)
 	defer preview.cleanup(ctx)
 
 	answer, _, model, err := askWithFallback(ctx, cfgWithMessageBudget(cfg, len(msgs)), sel, false, mod.Tag != "", userText, sysPrompt, chatOptions{}, preview.onDelta)
@@ -367,14 +363,14 @@ func (s *Service) handleFact(ctx context.Context, inv *command.Invocation) error
 		claim = "核查图片/附件中的说法"
 	}
 
-	if err := inv.Edit(ctx, kit.Feedback("working", "🔍 暴论核查中", "")); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 	sel, err := cfg.applySelectionOverride(cfg.selection("search"), mod.Tag, mod.Model)
 	if err != nil {
 		return err
 	}
-	preview := newLivePreview(ctx, inv, "暴论核查中")
+	preview := newLivePreview(ctx, inv, aiWorkingText)
 	defer preview.cleanup(ctx)
 
 	options := chatOptions{images: images.images, pdfs: atts.pdfs}
@@ -432,7 +428,7 @@ func (s *Service) handleJudge(ctx context.Context, inv *command.Invocation) erro
 		}
 	}
 
-	if err := inv.Edit(ctx, kit.Feedback("working", "⚖️ 赛博判官升堂中", "")); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 
@@ -490,7 +486,7 @@ func (s *Service) handleJudge(ctx context.Context, inv *command.Invocation) erro
 	if mod.Persona != "" {
 		sysPrompt = cfg.effectiveSystemPrompt(mod.Persona) + "\n\n" + judgePrompt
 	}
-	preview := newLivePreview(ctx, inv, "赛博判官审理中")
+	preview := newLivePreview(ctx, inv, aiWorkingText)
 	defer preview.cleanup(ctx)
 
 	heading := "群聊断案"

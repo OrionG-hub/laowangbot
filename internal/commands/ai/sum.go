@@ -163,11 +163,7 @@ func (s *Service) sumInstantOrQA(ctx context.Context, inv *command.Invocation) e
 	if !explicitCount && !isToday {
 		count = 100
 	}
-	progress := "📝 正在生成群聊摘要..."
-	if since > 0 {
-		progress = "📝 正在生成今日群聊摘要..."
-	}
-	if err := inv.EditText(ctx, progress); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 	htmlBody, err := s.summarize(ctx, inv.Client, sumJob{
@@ -202,7 +198,7 @@ func (s *Service) sumInstantOrQA(ctx context.Context, inv *command.Invocation) e
 }
 
 func (s *Service) sumAnswerQuestion(ctx context.Context, inv *command.Invocation, cfg aiConfig, count, since int, mod aiModifiers, question string) error {
-	if err := inv.Edit(ctx, kit.Feedback("working", "正在读取群聊上下文并思考", "")); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 	cutoff := since
@@ -222,7 +218,7 @@ func (s *Service) sumAnswerQuestion(ctx context.Context, inv *command.Invocation
 		sysPrompt = cfg.effectiveSystemPrompt(mod.Persona) + "\n\n" + sumQAPrompt
 	}
 	userText := fmt.Sprintf("群组：%s（最近 %d 条消息）\n\n聊天记录：\n%s\n\n问题：\n%s", title, len(rows), sumFormatMessages(rows), question)
-	preview := newLivePreview(ctx, inv, "AI 分析群聊中")
+	preview := newLivePreview(ctx, inv, aiWorkingText)
 	defer preview.cleanup(ctx)
 
 	answer, sources, model, err := askWithFallback(ctx, cfgWithMessageBudget(cfg, len(rows)), sel, false, mod.Tag != "", userText, sysPrompt, chatOptions{}, preview.onDelta)

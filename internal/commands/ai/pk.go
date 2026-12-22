@@ -151,11 +151,7 @@ func (s *Service) handlePK(ctx context.Context, inv *command.Invocation) error {
 		return kit.Fail("用法：ai pk [tag1,tag2[,tag3]] 问题")
 	}
 
-	var names []string
-	for _, t := range targets {
-		names = append(names, t.Tag)
-	}
-	if err := inv.Edit(ctx, kit.Feedback("working", "⚔️ 多模型 PK 中", strings.Join(names, " vs "))); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 

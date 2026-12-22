@@ -370,7 +370,11 @@ func (p *livePreview) onDelta(partial string) {
 	if display == "" {
 		return
 	}
-	text := "⏳ " + p.title + "…\n\n" + display + "▍"
+	header := p.title
+	if header == "" {
+		header = aiWorkingText
+	}
+	text := header + "\n\n" + display + "▍"
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

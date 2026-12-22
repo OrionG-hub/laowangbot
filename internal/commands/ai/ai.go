@@ -46,6 +46,8 @@ var (
 // Codex 的 UA 在 /v1/chat/completions 上会被 403 拦掉，Claude Code 的可正常通过。
 const ClientUserAgent = "claude-cli/2.1.14 (external, cli)"
 
+const aiWorkingText = "💬 正在整理回答"
+
 type aiProvider struct {
 	Tag       string            `json:"tag"`
 	URL       string            `json:"url"`
@@ -852,11 +854,7 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 			return err
 		}
 	}
-	title := "AI 思考中"
-	if search {
-		title = "AI 搜索中"
-	}
-	if err := inv.Edit(ctx, kit.Feedback("working", title, "")); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 
@@ -901,7 +899,7 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 		question = "分析附件内容"
 	}
 
-	preview := newLivePreview(ctx, inv, title)
+	preview := newLivePreview(ctx, inv, aiWorkingText)
 	defer preview.cleanup(ctx)
 
 	answer, sources, model, err := askWithFallback(ctx, cfg, sel, search, mod.Tag != "", userText, systemPrompt, options, preview.onDelta)

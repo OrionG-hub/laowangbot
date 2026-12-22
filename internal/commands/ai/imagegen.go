@@ -110,11 +110,7 @@ func (s *Service) handleImage(ctx context.Context, inv *command.Invocation) erro
 		}
 	}
 
-	status := "🎨 AI 生图中…"
-	if len(images.images) > 0 {
-		status = "🎨 AI 改图中…"
-	}
-	if err := inv.EditText(ctx, status); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 

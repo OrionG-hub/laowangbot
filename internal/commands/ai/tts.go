@@ -27,7 +27,7 @@ const (
 	fishEndpoint = "https://api.fish.audio/v1/tts"
 	defaultVoice = "雷军"
 	ttsMaxText   = 1000
-	ttsMaxSpeak  = 500
+	ttsMaxSpeak  = 90
 )
 
 var builtinVoices = map[string]string{
@@ -208,6 +208,24 @@ func cleanSpokenText(text string) string {
 	return strings.TrimSpace(out.String())
 }
 
+func truncateSpoken(runes []rune, limit int) string {
+	if len(runes) <= limit {
+		return strings.TrimSpace(string(runes))
+	}
+	cut := runes[:limit]
+	for i := len(cut) - 1; i >= limit/3; i-- {
+		if strings.ContainsRune("。！？!?", cut[i]) {
+			return strings.TrimSpace(string(cut[:i+1]))
+		}
+	}
+	for i := len(cut) - 1; i >= limit/2; i-- {
+		if strings.ContainsRune("，,、；;", cut[i]) {
+			return strings.TrimSpace(string(cut[:i]))
+		}
+	}
+	return strings.TrimSpace(string(cut))
+}
+
 func sanitizeAIReplyForTTS(text string) string {
 	text = strings.TrimSpace(sumThinkPattern.ReplaceAllString(text, ""))
 	stripped := strings.TrimSpace(ttsStageParens.ReplaceAllString(text, ""))
@@ -216,7 +234,7 @@ func sanitizeAIReplyForTTS(text string) string {
 	}
 	text = cleanSpokenText(text)
 	if runes := []rune(text); len(runes) > ttsMaxSpeak {
-		text = strings.TrimSpace(string(runes[:ttsMaxSpeak]))
+		text = truncateSpoken(runes, ttsMaxSpeak)
 	}
 	return text
 }
@@ -564,7 +582,7 @@ func (s *Service) ttsSpeakVerbatim(ctx context.Context, inv *command.Invocation,
 	if count := utf8.RuneCountInString(text); count > ttsMaxText {
 		return inv.EditText(ctx, fmt.Sprintf("❌ 太长了：%d 字，一次最多 %d 字", count, ttsMaxText))
 	}
-	if err := inv.EditText(ctx, "🔊 "+role+" 正在念…"); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 	audio, err := synthesizeFish(ctx, cfg.TTS.Model, apiKey, voiceID, text)
@@ -605,7 +623,7 @@ func resolveTTSPersonaAndVoice(cfg aiConfig, selfID, inlinePersona, inlineVoice,
 		// 2) 匹配纯 Fish Audio 音色名（单次调用该音色并按角色口吻回复）
 		if vName, vID, ok := cfg.resolveVoiceByNameOrIndex(cleanFirst, false); ok {
 			label = vName
-			voicePrompt = "你是「" + vName + "」，请完全代入该角色的经典说话语气、口头禅与人设进行口语回复或回怼。控制在2-3句短话内，不要输出任何Markdown、列表、星号、表情包或括号动作描写。"
+			voicePrompt = "你是「" + vName + "」，请完全代入该角色的经典说话语气、口头禅与人设进行口语回复或回怼。1-2句简短口语，严格控制在15-40字内（不超过50字），干脆利落不啰嗦，不要输出任何Markdown、列表、星号、表情包或括号动作描写。"
 			voiceName, voiceID = vName, vID
 			instruction = strings.TrimSpace(tail)
 		}
@@ -627,7 +645,7 @@ func resolveTTSPersonaAndVoice(cfg aiConfig, selfID, inlinePersona, inlineVoice,
 			label = "正常"
 			voicePrompt = builtinPersonas[0].VoicePrompt
 			if strings.TrimSpace(cfg.Prompt) != "" {
-				voicePrompt = strings.TrimSpace(cfg.Prompt) + "\n\n【语音输出要求】请直接用口语化的2-3句短话回复或回怼，禁止输出任何Markdown、列表、星号、表情包或括号动作描写。"
+				voicePrompt = strings.TrimSpace(cfg.Prompt) + "\n\n【语音输出要求】请直接用1-2句简短口语（严格控制在15-40字内，不超过50字，干脆利落不啰嗦）回复或回怼，禁止输出任何Markdown、列表、星号、表情包或括号动作描写。"
 			}
 			instruction = rest
 		}
@@ -661,7 +679,7 @@ func (s *Service) ttsSmartReply(ctx context.Context, inv *command.Invocation) er
 		}
 	}
 	mod := parseModifiers(cfg, withoutVoice)
-	label, voicePrompt, voiceName, voiceID, instruction := resolveTTSPersonaAndVoice(cfg, selfID, mod.Persona, voiceFlag, mod.Text)
+	_, voicePrompt, voiceName, voiceID, instruction := resolveTTSPersonaAndVoice(cfg, selfID, mod.Persona, voiceFlag, mod.Text)
 
 	var reply *bot.Message
 	if inv.Message.ReplyToID != 0 {
@@ -732,7 +750,7 @@ func (s *Service) ttsSmartReply(ctx context.Context, inv *command.Invocation) er
 	if instruction != "" {
 		userParts = append(userParts, "补充要求/你想说的话题：\n"+instruction)
 	} else {
-		userParts = append(userParts, "请结合以上上下文，直接用你的角色人设口语化回复或回怼最后一条消息。")
+		userParts = append(userParts, "请结合以上上下文，直接用你的角色人设用1-2句简短口语（约15-40字）回复或回怼最后一条消息，不要啰嗦。")
 	}
 	userText := strings.Join(userParts, "\n\n")
 
@@ -749,7 +767,7 @@ func (s *Service) ttsSmartReply(ctx context.Context, inv *command.Invocation) er
 		}
 	}
 
-	if err := inv.EditText(ctx, "🎭 正在构思台词（"+label+"）…"); err != nil {
+	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 	aiReply, _, _, err := askWithFallback(ctx, cfg, sel, false, mod.Tag != "", userText, voicePrompt, options, nil)
@@ -759,9 +777,6 @@ func (s *Service) ttsSmartReply(ctx context.Context, inv *command.Invocation) er
 	spoken := sanitizeAIReplyForTTS(aiReply)
 	if spoken == "" {
 		return kit.Fail("AI 生成的台词过滤后为空，请重试")
-	}
-	if err := inv.EditText(ctx, "🔊 "+voiceName+" 正在发声…"); err != nil {
-		return err
 	}
 	audio, err := synthesizeFish(ctx, cfg.TTS.Model, apiKey, voiceID, spoken)
 	if err != nil {
