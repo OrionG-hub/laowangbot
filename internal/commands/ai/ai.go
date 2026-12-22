@@ -279,7 +279,7 @@ func (s *Service) translate(ctx context.Context, text, target string) (string, e
 
 func aiHelp(prefix string) string {
 	p := command.Escape(prefix)
-	return "<blockquote expandable><b>🤖 智能 AI 助手</b>\n\n<b>💬 对话与搜索:</b>\n• <code>" + p + "ai 问题</code> - 联网提问（自动回溯回复链/图片/文档/语音/网页链接）\n• <code>" + p + "ai @人设 问题</code> / <code>" + p + "ai -m tag 问题</code> - 单次指定人设或模型\n• <code>" + p + "ai search 问题</code> - 强制联网搜索\n• <code>" + p + "ai pk [tag1,tag2] 问题</code> - 多模型并排 PK\n\n<b>🎭 人设与语音嘴替（原 .t）:</b>\n• <code>" + p + "ai role</code> - 查看/切换预置人设（御姐/尤物(骚女)/萝莉/正常/油腻大叔/毒舌/嘴臭等）\n• <code>" + p + "ai role add 名称 提示词</code> / <code>use 名称|off</code>\n• <code>" + p + "ai t [人设|音色] [-v 音色] [补充指令]</code> - 智能结合上下文生成语音回复/回怼\n• <code>" + p + "ai t say [-v 音色] [文本]</code> - 原文朗读（不经 AI 改写）\n• <code>" + p + "ai t song 歌名 歌手 文本</code> - 带封面 MP3\n• <code>" + p + "ai t voice [页码|音色名|#序号]</code>（或 <code>role</code>） / <code>key 密钥</code> / <code>model [名]</code> / <code>fm 链接</code>\n\n<b>📊 群聊摘要与速问（原 .sum）:</b>\n• <code>" + p + "ai sum [数量|today]</code> - 摘要当前群（默认 100 条，不限条数）\n• <code>" + p + "ai sum [数量|today] 问题</code> - 基于近期聊天记录速问\n• <code>" + p + "ai sum add here 2h 100</code> / <code>list</code> / <code>run ID</code> / <code>del ID</code> / <code>edit ID</code> / <code>set</code>\n\n<b>🎨 生图与改图:</b>\n• <code>" + p + "ai img 描述</code> - 文生图；回复图片或群友消息自动改图/二创头像\n• <code>" + p + "ai img preview [on|off]</code>\n\n<b>🎲 群聊整活与查证:</b>\n• <code>" + p + "ai profile [数量]</code>（<code>鉴定</code>） - 群友成分画像与 MBTI 盲猜\n• <code>" + p + "ai roast [数量]</code>（<code>锐评</code>） - 毒舌锐评群友\n• <code>" + p + "ai fact [内容]</code>（<code>查证</code>） - 暴论联网核查打假\n• <code>" + p + "ai judge [数量]</code>（<code>断案</code>） - 群聊赛博判官\n\n<b>⚙️ 模型与配置:</b>\n• <code>" + p + "ai config add tag url key [type]</code> / <code>list</code> / <code>set</code> / <code>del</code>\n• <code>" + p + "ai model chat|search|image tag model</code> / <code>use [序号|tag]</code>\n• <code>" + p + "ai fallback [auto|set tag1 tag2|off]</code> - 失败自动容灾回退\n• <code>" + p + "ai reasoning</code> / <code>service</code> / <code>prompt</code> / <code>collapse</code> / <code>timeout</code> / <code>telegraph</code></blockquote>\n\n<b>密钥配置：</b>涉及 API Key 的命令请在收藏夹中执行。旧版 <code>sum.json</code> / <code>t.json</code> 启动自动合并。"
+	return "<blockquote expandable><b>🤖 智能 AI 助手</b>\n\n<b>💬 对话与搜索:</b>\n• <code>" + p + "ai 问题</code> - 简洁联网问答（不套用当前人设；自动回溯回复链/图片/文档/语音/网页链接）\n• <code>" + p + "ai @人设 问题</code> / <code>" + p + "ai -m tag 问题</code> - 单次指定人设或模型\n• <code>" + p + "ai search 问题</code> - 强制联网搜索\n• <code>" + p + "ai pk [tag1,tag2] 问题</code> - 多模型并排 PK\n\n<b>🎭 人设与语音嘴替（原 .t）:</b>\n• <code>" + p + "ai r [人设] [内容]</code>（<code>rp</code>/<code>chat</code>） - 文字人格回复/回怼（支持回复链上下文）\n• <code>" + p + "ai role</code> - 查看/切换默认人设（仅作用于 <code>ai r</code> / <code>ai t</code>；御姐/尤物(骚女)/萝莉/正常/油腻大叔/毒舌/嘴臭等）\n• <code>" + p + "ai role add 名称 提示词</code> / <code>use 名称|off</code>\n• <code>" + p + "ai t [人设|音色] [-v 音色] [补充指令]</code> - 智能结合上下文生成语音回复/回怼\n• <code>" + p + "ai t say [-v 音色] [文本]</code> - 原文朗读（不经 AI 改写）\n• <code>" + p + "ai t song 歌名 歌手 文本</code> - 带封面 MP3\n• <code>" + p + "ai t voice [页码|音色名|#序号]</code>（或 <code>role</code>） / <code>key 密钥</code> / <code>model [名]</code> / <code>fm 链接</code>\n\n<b>📊 群聊摘要与速问（原 .sum）:</b>\n• <code>" + p + "ai sum [数量|today]</code> - 摘要当前群（默认 100 条，不限条数）\n• <code>" + p + "ai sum [数量|today] 问题</code> - 基于近期聊天记录速问\n• <code>" + p + "ai sum add here 2h 100</code> / <code>list</code> / <code>run ID</code> / <code>del ID</code> / <code>edit ID</code> / <code>set</code>\n\n<b>🎨 生图与改图:</b>\n• <code>" + p + "ai img 描述</code> - 文生图；回复图片或群友消息自动改图/二创头像\n• <code>" + p + "ai img preview [on|off]</code>\n\n<b>🎲 群聊整活与查证:</b>\n• <code>" + p + "ai profile [数量]</code>（<code>鉴定</code>） - 群友成分画像与 MBTI 盲猜\n• <code>" + p + "ai roast [数量]</code>（<code>锐评</code>） - 毒舌锐评群友\n• <code>" + p + "ai fact [内容]</code>（<code>查证</code>） - 暴论联网核查打假\n• <code>" + p + "ai judge [数量]</code>（<code>断案</code>） - 群聊赛博判官\n\n<b>⚙️ 模型与配置:</b>\n• <code>" + p + "ai config add tag url key [type]</code> / <code>list</code> / <code>set</code> / <code>del</code>\n• <code>" + p + "ai model chat|search|image tag model</code> / <code>use [序号|tag]</code>\n• <code>" + p + "ai fallback [auto|set tag1 tag2|off]</code> - 失败自动容灾回退\n• <code>" + p + "ai reasoning</code> / <code>service</code> / <code>prompt</code> / <code>collapse</code> / <code>timeout</code> / <code>telegraph</code></blockquote>\n\n<b>密钥配置：</b>涉及 API Key 的命令请在收藏夹中执行。旧版 <code>sum.json</code> / <code>t.json</code> 启动自动合并。"
 }
 
 // Register 注册 .ai 及其内置定时摘要任务。
@@ -294,7 +294,7 @@ func Register(a *app.App) *Service {
 	service.migrateLegacyData()
 	shared = service
 	a.Registry.AddJob(service.runSummaryJob)
-	a.Registry.Register(&command.Command{Name: "ai", Description: "AI 对话、搜索、生图、群聊摘要、语音嘴替与趣味工具", Usage: "[search|sum|t|img|pk|role|fact|judge|profile|roast] ...", Help: aiHelp, Timeout: 15 * time.Minute,
+	a.Registry.Register(&command.Command{Name: "ai", Description: "AI 对话、搜索、生图、群聊摘要、语音嘴替与趣味工具", Usage: "[search|r|sum|t|img|pk|role|fact|judge|profile|roast] ...", Help: aiHelp, Timeout: 15 * time.Minute,
 		Handle: func(ctx context.Context, inv *command.Invocation) error {
 			err := service.handle(ctx, inv)
 			if err == nil || ctx.Err() != nil {
@@ -340,7 +340,7 @@ func modelStatus(cfg aiConfig) string {
 		"🖼️ image 模型: " + command.Code(orUnset(cfg.CurrentImageModel)),
 	}
 	if cfg.ActivePersona != "" {
-		rows = append(rows, "🎭 当前人设: "+command.Code(cfg.ActivePersona))
+		rows = append(rows, "🎭 当前人设: "+command.Code(cfg.ActivePersona)+"（用于 ai r / ai t）")
 	}
 	return "🤖 <b>当前 AI 配置:</b>\n\n" + strings.Join(rows, "\n")
 }
@@ -586,10 +586,15 @@ func (s *Service) handle(ctx context.Context, inv *command.Invocation) error {
 			return err
 		}
 		return inv.Edit(ctx, kit.Feedback("success", "AI 输出设置已更新", ""))
+	case "r", "rp", "chat":
+		return s.askWithMode(ctx, inv, askModePersona)
 	case "telegraph":
 		return s.telegraph(ctx, inv)
 	}
-	return s.ask(ctx, inv, sub == "search")
+	if sub == "search" {
+		return s.askWithMode(ctx, inv, askModeSearch)
+	}
+	return s.askWithMode(ctx, inv, askModeNormal)
 }
 
 // telegraph 处理 .ai telegraph：不带参数显示状态，on|off|limit|del 修改设置或删除记录。
@@ -746,17 +751,40 @@ func composeQuestion(own string, chain []string) (question, userText string) {
 	return question, "上下文:\n" + cleaned[0] + "\n\n问题:\n" + question
 }
 
+type askMode int
+
+const (
+	askModeNormal askMode = iota
+	askModeSearch
+	askModePersona
+)
+
 func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool) error {
+	if search {
+		return s.askWithMode(ctx, inv, askModeSearch)
+	}
+	return s.askWithMode(ctx, inv, askModeNormal)
+}
+
+func (s *Service) askWithMode(ctx context.Context, inv *command.Invocation, mode askMode) error {
 	cfg, err := s.read()
 	if err != nil {
 		return err
 	}
+	search := mode == askModeSearch
 	skip := 0
-	if search {
+	if mode == askModeSearch || mode == askModePersona {
 		skip = 1
 	}
 	rawOwn := questionText(inv, skip)
 	mod := parseModifiers(cfg, rawOwn)
+	if mode == askModePersona && mod.Persona == "" && mod.Text != "" {
+		first, tail := nextToken(mod.Text)
+		if pName, _, ok := cfg.resolvePersona(first); ok {
+			mod.Persona = pName
+			mod.Text = strings.TrimSpace(tail)
+		}
+	}
 	own := mod.Text
 	reply, err := inv.Client.GetReply(ctx, inv.Message)
 	if err != nil {
@@ -859,10 +887,14 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 
 	hasMedia := len(images.images) > 0 || len(atts.pdfs) > 0 || len(atts.audios) > 0 || atts.textBlock != ""
 	if question == "" && !hasMedia {
-		if search {
+		switch mode {
+		case askModePersona:
+			return kit.Fail("用法：ai r [人设] [内容]（或回复消息使用 ai r [人设]）")
+		case askModeSearch:
 			return kit.Fail("请输入搜索问题或回复一条文字消息")
+		default:
+			return kit.Fail("请输入问题或回复一条文字消息")
 		}
-		return kit.Fail("请输入问题或回复一条文字消息")
 	}
 	if kit.UTF16Len(question) > 100000 {
 		return kit.Fail("输入内容过长")
@@ -876,16 +908,21 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 		return err
 	}
 
-	mode := "chat"
+	selMode := "chat"
 	if search {
-		mode = "search"
+		selMode = "search"
 	}
-	baseSel := cfg.selection(mode)
+	baseSel := cfg.selection(selMode)
 	sel, err := cfg.applySelectionOverride(baseSel, mod.Tag, mod.Model)
 	if err != nil {
 		return err
 	}
-	systemPrompt := cfg.effectiveSystemPrompt(mod.Persona)
+	var systemPrompt string
+	if mode == askModePersona {
+		systemPrompt = cfg.effectiveSystemPrompt(mod.Persona)
+	} else {
+		systemPrompt = cfg.qaSystemPrompt(mod.Persona)
+	}
 
 	options := chatOptions{images: images.images, pdfs: atts.pdfs, audios: atts.audios}
 	if len(atts.audios) > 0 {

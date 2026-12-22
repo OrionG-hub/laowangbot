@@ -173,24 +173,40 @@ func customWithFallback(name string, custom aiPersona) aiPersona {
 	return p
 }
 
-// effectiveSystemPrompt 根据单次人设、当前激活人设和全局 prompt 组合最终系统提示词。
-func (c aiConfig) effectiveSystemPrompt(inlinePersona string) string {
-	chosen := strings.TrimSpace(inlinePersona)
-	if chosen == "" {
-		chosen = strings.TrimSpace(c.ActivePersona)
-	}
+const aiDefaultConcisePrompt = "请直接、简洁、准确地回答问题：结论先行，控制在必要要点内，避免寒暄、客套、复述问题、多余铺垫和免责声明；仅在用户明确要求展开或写长文时详细说明。"
+
+func (c aiConfig) personaPromptOnly(chosen string) string {
 	globalPrompt := strings.TrimSpace(c.Prompt)
+	fallback := globalPrompt
+	if fallback == "" {
+		fallback = aiDefaultConcisePrompt
+	}
 	if chosen == "" || chosen == "正常" || strings.EqualFold(chosen, "normal") || strings.EqualFold(chosen, "off") {
-		return globalPrompt
+		return fallback
 	}
 	name, p, ok := c.resolvePersona(chosen)
 	if !ok || name == "正常" || strings.TrimSpace(p.Prompt) == "" {
-		return globalPrompt
+		return fallback
 	}
 	if globalPrompt == "" {
 		return strings.TrimSpace(p.Prompt)
 	}
 	return strings.TrimSpace(p.Prompt) + "\n\n" + globalPrompt
+}
+
+// qaSystemPrompt 用于 .ai / .ai search / .ai pk：不套用当前激活人设，默认返回简洁回答提示词。
+// 仅在显式指定 @人设 时才单次叠加该人设。
+func (c aiConfig) qaSystemPrompt(inlinePersona string) string {
+	return c.personaPromptOnly(strings.TrimSpace(inlinePersona))
+}
+
+// effectiveSystemPrompt 根据单次人设、当前激活人设和全局 prompt 组合最终系统提示词（用于 .ai r）。
+func (c aiConfig) effectiveSystemPrompt(inlinePersona string) string {
+	chosen := strings.TrimSpace(inlinePersona)
+	if chosen == "" {
+		chosen = strings.TrimSpace(c.ActivePersona)
+	}
+	return c.personaPromptOnly(chosen)
 }
 
 type aiModifiers struct {
@@ -360,7 +376,7 @@ func (s *Service) handlePersona(ctx context.Context, inv *command.Invocation) er
 			}
 			p := command.Escape(inv.Prefix)
 			lines = append(lines, "",
-				"用法：<code>"+p+"ai @人设 问题</code> 单次调用 · <code>"+p+"ai role use 名称|off</code> 切换 · <code>"+p+"ai role add 名称 提示词</code> 新增 · <code>"+p+"ai role del 名称</code> 删除")
+				"用法：<code>"+p+"ai r [人设] 内容</code> 人格回复 · <code>"+p+"ai role use 名称|off</code> 切换默认人设（仅用于 ai r / ai t） · <code>"+p+"ai role add 名称 提示词</code> 新增 · <code>"+p+"ai role del 名称</code> 删除")
 			return strings.Join(lines, "\n")
 		})
 	case "use":

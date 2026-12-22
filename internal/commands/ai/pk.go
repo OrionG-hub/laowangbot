@@ -155,7 +155,7 @@ func (s *Service) handlePK(ctx context.Context, inv *command.Invocation) error {
 		return err
 	}
 
-	systemPrompt := cfg.effectiveSystemPrompt(mod.Persona)
+	systemPrompt := cfg.qaSystemPrompt(mod.Persona)
 	results := make([]pkResult, len(targets))
 	var wg sync.WaitGroup
 	for i, target := range targets {
