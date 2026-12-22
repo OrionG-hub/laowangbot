@@ -771,9 +771,11 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 	// 让追问能继承更早的对话上下文与原始图片/附件。
 	var chainMsgs []*bot.Message
 	var chainTexts []string
+	var ancestorTexts []string
+	directText := ""
 	if reply != nil {
 		chainMsgs = append(chainMsgs, reply)
-		directText := reply.Text
+		directText = reply.Text
 		if q := strings.TrimSpace(inv.Message.QuoteText); q != "" {
 			directText = q
 		}
@@ -795,12 +797,28 @@ func (s *Service) ask(ctx context.Context, inv *command.Invocation, search bool)
 			seen[prev.ID] = struct{}{}
 			chainMsgs = append(chainMsgs, prev)
 			chainTexts = append(chainTexts, prev.Text)
+			ancestorTexts = append(ancestorTexts, prev.Text)
 			cur = prev
 		}
 		slices.Reverse(chainTexts)
+		slices.Reverse(ancestorTexts)
 	}
 
-	question, userText := composeQuestion(own, chainTexts)
+	var question, userText string
+	if own == "" {
+		if ownLabel, ownPrompt := directMediaPrompt(inv.Message); ownLabel != "" {
+			question = ownLabel
+			_, userText = composeQuestion(ownPrompt, chainTexts)
+		} else if reply != nil && cleanAIContextText(directText) == "" {
+			if replyLabel, replyPrompt := directMediaPrompt(reply); replyLabel != "" {
+				question = replyLabel
+				_, userText = composeQuestion(replyPrompt, ancestorTexts)
+			}
+		}
+	}
+	if question == "" && userText == "" {
+		question, userText = composeQuestion(own, chainTexts)
+	}
 	fromReply, err := collectImages(ctx, inv.Client, reply)
 	if err != nil {
 		return err

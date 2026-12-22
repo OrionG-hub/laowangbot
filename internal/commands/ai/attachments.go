@@ -83,6 +83,45 @@ func isAudioDocument(doc *tg.Document) (bool, string) {
 	return false, ""
 }
 
+// directMediaPrompt 识别消息本身是否携带需要 AI 直接回应的媒体/附件（用于无文字回复场景）。
+func directMediaPrompt(msg *bot.Message) (label, prompt string) {
+	if msg == nil || msg.Raw == nil {
+		return "", ""
+	}
+	mediaClass, ok := msg.Raw.GetMedia()
+	if !ok {
+		return "", ""
+	}
+	switch m := mediaClass.(type) {
+	case *tg.MessageMediaPhoto:
+		return "图片消息", "请查看并回应这张图片"
+	case *tg.MessageMediaDocument:
+		doc, ok := m.Document.(*tg.Document)
+		if !ok || animatedDocument(doc) {
+			return "", ""
+		}
+		mime := strings.ToLower(strings.TrimSpace(doc.MimeType))
+		if aiImageMime.MatchString(mime) {
+			return "图片消息", "请查看并回应这张图片"
+		}
+		if isAudio, _ := isAudioDocument(doc); isAudio {
+			return "语音消息", "请听取并回应这段语音消息"
+		}
+		name := docFileName(doc)
+		ext := strings.ToLower(filepath.Ext(name))
+		if mime == "application/pdf" || ext == ".pdf" {
+			if name != "" {
+				return "分析 PDF：" + name, "请阅读并分析这份 PDF 文档"
+			}
+			return "PDF 文档", "请阅读并分析这份 PDF 文档"
+		}
+		if isTextMime(mime) || textAttachExts[ext] {
+			return "分析附件内容", "请阅读并分析这份附件内容"
+		}
+	}
+	return "", ""
+}
+
 func isTextMime(mime string) bool {
 	mime = strings.ToLower(strings.TrimSpace(mime))
 	if strings.HasPrefix(mime, "text/") {
