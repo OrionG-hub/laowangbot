@@ -1,6 +1,12 @@
 # 变更记录
 
-版本规则：本次主程序升级到 1.1.29。
+版本规则：本次主程序升级到 1.1.30。
+
+## 1.1.30
+
+- 优化 `.dav` JSON 归档与目录结构：带文字媒体同目录保存 `<最终文件名>.json`（含 `mediaFile`/`mediaSize`/`mediaSha256` 及 `linked_ids` 双向关联）；纯文本存 `messages/<HHMMSS>_<正文前8字>_<ID>.json`；跨午夜/隔天补传复用媒体所在目录。
+- 新增整组相册（Media Group）归档、最多 5 个上传任务 FIFO 排队与 `.dav cancel all`、`.dav list here|关键词` 搜索、`.dav info` 关联记录展示、下载百分比与普通 `PUT` 上传速率显示、以及基于媒体属性的兜底命名与扩展名补全。
+- 性能与可靠性优化：`PROPFIND` 解析大小并复用单次目录快照以跳过无意义 `GET`；纯文本始终内存直传；CloudDrive `≤80 MB` 跳过 `OPTIONS`/`PATCH` 并新增 `.dav config verify chunked|off|on` 校验策略；幂等请求与 `PATCH` 分片自动退避重试（最多 3 次）；修复目录改名后 `knownDirs` 缓存未失效，并在上传/校验失败或 `MOVE` 明确拒绝时尽力清理 `.partial-` 临时文件。
 
 ## 1.1.29
 

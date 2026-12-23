@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"sort"
 	"time"
 
 	"github.com/OrionG-hub/laowangbot/internal/app"
@@ -12,19 +13,63 @@ import (
 	"github.com/gotd/td/tg"
 )
 
+const albumRadius = 30
+
 func help(prefix string) string {
 	p := command.Escape(prefix)
-	return "☁️ <b>WebDAV 文件归档</b>\n回复单条文本、图片、视频、文件：<code>" + p + "dav</code>\n纯文本保存 JSON；媒体附带文字时另存一份消息 JSON。\n<code>" + p + "dav list</code> 全部记录（每页10条）\n<code>" + p + "dav list YYYY-MM-DD</code> 按上传日期查询\n<code>" + p + "dav next</code> / <code>" + p + "dav prev</code> / <code>" + p + "dav page 3</code>\n列表固定5分钟有效，翻页不续期；每个聊天独立。\n<code>" + p + "dav info 记录ID</code> 查看完整路径\n<code>" + p + "dav test</code> 只读检查连接\n<code>" + p + "dav config</code> 配置方式（仅收藏夹）\n普通 WebDAV（默认）：整文件上传；CloudDrive：HTTP 按 80 MB 分片，无需 Token。\n在配置面板选择上传模式；普通服务不一定支持分片。\n<code>" + p + "dav cancel</code> 取消当前上传\n仅账号本人可用；日期为北京时间，群组/频道改名后，下次上传同步重命名目录。"
+	return "☁️ <b>WebDAV 文件归档</b>\n回复单条文本、图片、视频、文件或相册：<code>" + p + "dav</code>\n媒体附带文字时同目录保存 <code>原文件名.json</code>；纯文本存 <code>messages/时间_前8字_ID.json</code>。\n<code>" + p + "dav list</code> 全部记录（每页10条）\n<code>" + p + "dav list YYYY-MM-DD</code> 按上传日期查询\n<code>" + p + "dav list here</code> 仅看当前会话\n<code>" + p + "dav list 关键词</code> 按文件名/群名/路径搜索\n<code>" + p + "dav next</code> / <code>" + p + "dav prev</code> / <code>" + p + "dav page 3</code>\n<code>" + p + "dav info 记录ID</code> 查看完整路径与关联记录\n<code>" + p + "dav test</code> 只读检查连接\n<code>" + p + "dav config</code> 配置方式（仅收藏夹）\n支持 <code>verify chunked|off|on</code> 控制 CloudDrive 回读校验。\n支持最多 5 个上传排队；<code>" + p + "dav cancel</code> 取消当前，<code>cancel all</code> 清空队列。\n仅账号本人可用；日期为北京时间，群组/频道改名后，下次上传同步重命名目录。"
 }
 
 var configValue = regexp.MustCompile(`(?s)^\S+\s+config\s+\S+\s+(.+)$`)
 
-// Register installs the owner-only .dav command; uploads have a one-hour limit.
+// Register installs the owner-only .dav command; per-action timeouts live in service.
 func Register(a *app.App) {
 	s := newService(a.Root)
 	a.OnClose(s.shutdown)
-	a.Registry.Register(&command.Command{Name: "dav", Description: "WebDAV 文件归档", Usage: "[list|next|prev|page|info|test|config|cancel|help]", Help: help, Timeout: time.Hour, Handle: func(ctx context.Context, inv *command.Invocation) error {
-		r := &request{args: inv.Args, chatID: inv.Message.ChatID, prefix: inv.Prefix, owner: inv.Trigger == nil && (inv.Message.Out || inv.Message.SenderID() == inv.Client.SelfID()), saved: inv.Message.Saved, edit: inv.Edit, reply: func(ctx context.Context) (*bot.Message, error) { return inv.Client.GetReply(ctx, inv.Message) }, download: inv.Client.DownloadTo}
+	a.Registry.Register(&command.Command{Name: "dav", Description: "WebDAV 文件归档", Usage: "[list|next|prev|page|info|test|config|cancel|help]", Help: help, Timeout: -1, Handle: func(ctx context.Context, inv *command.Invocation) error {
+		r := &request{
+			args:     inv.Args,
+			chatID:   inv.Message.ChatID,
+			prefix:   inv.Prefix,
+			owner:    inv.Trigger == nil && (inv.Message.Out || inv.Message.SenderID() == inv.Client.SelfID()),
+			saved:    inv.Message.Saved,
+			edit:     inv.Edit,
+			reply:    func(ctx context.Context) (*bot.Message, error) { return inv.Client.GetReply(ctx, inv.Message) },
+			download: inv.Client.DownloadTo,
+			album: func(ctx context.Context, message *bot.Message) ([]*bot.Message, error) {
+				grouped, ok := message.Raw.GetGroupedID()
+				if !ok || grouped == 0 {
+					return []*bot.Message{message}, nil
+				}
+				peer, err := inv.Client.InputPeer(message.Peer)
+				if err != nil {
+					return []*bot.Message{message}, nil
+				}
+				ids := make([]int, 0, 2*albumRadius+1)
+				for id := message.ID - albumRadius; id <= message.ID+albumRadius; id++ {
+					if id > 0 {
+						ids = append(ids, id)
+					}
+				}
+				found, err := inv.Client.GetMessages(ctx, peer, ids)
+				if err != nil {
+					return []*bot.Message{message}, nil
+				}
+				var members []*bot.Message
+				for _, candidate := range found {
+					if id, ok := candidate.GetGroupedID(); ok && id == grouped {
+						if env, ok := bot.Envelope(candidate, inv.Client.SelfID(), false, inv.Client.Peers()); ok {
+							members = append(members, env)
+						}
+					}
+				}
+				if len(members) == 0 {
+					return []*bot.Message{message}, nil
+				}
+				sort.Slice(members, func(i, j int) bool { return members[i].ID < members[j].ID })
+				return members, nil
+			},
+		}
 		if match := configValue.FindStringSubmatch(inv.Text); len(match) > 1 {
 			r.value = match[1]
 		}
@@ -64,7 +109,7 @@ func Register(a *app.App) {
 		if err := s.handle(ctx, r); err != nil {
 			text := err.Error()
 			if errors.Is(err, context.Canceled) {
-				text = "任务已取消；远端可能保留未完成文件"
+				text = "任务已取消；未完成的临时文件会尝试清理"
 			} else if errors.Is(err, context.DeadlineExceeded) {
 				text = "任务或网络请求超时；远端可能保留未完成文件"
 			}

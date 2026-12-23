@@ -7,11 +7,12 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
 
-const cloudDriveChunkSize int64 = 80_000_000
+var cloudDriveChunkSize int64 = 80_000_000
 
 type cloudDriveClient struct{ dav *davClient }
 
@@ -31,13 +32,29 @@ func (c cloudDriveClient) test(ctx context.Context) error {
 	return errors.New("服务端未声明 sabredav-partialupdate，无法使用 HTTP 分片续写")
 }
 
-func (c cloudDriveClient) upload(ctx context.Context, file, destination string, size int64, digest []byte, progress func(int64, int64)) error {
-	if err := c.test(ctx); err != nil {
-		return err
+func (c cloudDriveClient) shouldVerify(size int64, verifyMode string) bool {
+	switch verifyMode {
+	case "on":
+		return true
+	case "off":
+		return false
+	default: // "" or "chunked"
+		return size > cloudDriveChunkSize
 	}
+}
+
+func (c cloudDriveClient) upload(ctx context.Context, file, destination string, size int64, digest []byte, verifyMode string, progress func(int64, int64)) (bool, error) {
+	multiChunk := size > cloudDriveChunkSize
+	if multiChunk {
+		if err := c.test(ctx); err != nil {
+			return false, err
+		}
+	}
+	verifyContent := c.shouldVerify(size, verifyMode)
+
 	source, err := os.Open(file)
 	if err != nil {
-		return errors.New("无法读取本地临时文件")
+		return false, errors.New("无法读取本地临时文件")
 	}
 	defer source.Close()
 	temporary := destination + ".partial-" + uuid.NewString()
@@ -52,25 +69,65 @@ func (c cloudDriveClient) upload(ctx context.Context, file, destination string, 
 			method = "PUT"
 			headers = map[string]string{"Content-Type": "application/octet-stream", "If-None-Match": "*"}
 		}
-		res, err := c.dav.requestReader(ctx, method, temporary, headers, io.NewSectionReader(source, offset, length), length)
-		if err != nil {
-			return err
+		maxAttempts := 1
+		if method == "PATCH" {
+			maxAttempts = 3
+		}
+		var res response
+		var reqErr error
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			if attempt > 0 {
+				if err := sleepBackoff(ctx, retryBackoffs[min(attempt-1, len(retryBackoffs)-1)]); err != nil {
+					c.dav.cleanupPartial(ctx, temporary)
+					return false, err
+				}
+			}
+			var reader io.Reader = io.NewSectionReader(source, offset, length)
+			if method == "PUT" && !multiChunk && progress != nil {
+				now := time.Now()
+				reader = &progressReader{r: reader, total: size, started: now, last: now, onProgress: func(sent, total int64, _ float64) {
+					progress(sent, total)
+				}}
+			}
+			res, reqErr = c.dav.requestReader(ctx, method, temporary, headers, reader, length)
+			if reqErr != nil {
+				if ctx.Err() != nil || attempt+1 >= maxAttempts {
+					c.dav.cleanupPartial(ctx, temporary)
+					return false, reqErr
+				}
+				continue
+			}
+			if shouldRetryStatus(res.status) && attempt+1 < maxAttempts {
+				continue
+			}
+			break
 		}
 		if (method == "PUT" && res.status != 200 && res.status != 201 && res.status != 204) ||
 			(method == "PATCH" && res.status != 200 && res.status != 204) {
-			return fmt.Errorf("CloudDrive HTTP %s 分片失败：HTTP %d；请检查 CDN 放行、请求上限及续写权限，未完成文件已保留", method, res.status)
+			note := "未完成文件已保留"
+			if c.dav.cleanupPartial(ctx, temporary) {
+				note = "临时文件已清理"
+			}
+			return false, fmt.Errorf("CloudDrive HTTP %s 分片失败：HTTP %d；请检查 CDN 放行、请求上限及续写权限，%s", method, res.status, note)
 		}
 		offset += length
-		if progress != nil {
+		if progress != nil && (multiChunk || verifyContent) {
 			progress(offset, size)
 		}
 	}
-	// Some servers acknowledge PATCH without preserving all bytes. Read back
-	// and hash the staging object before publishing or writing a success record.
-	if err := c.verifyContent(ctx, temporary, size, digest); err != nil {
-		return err
+	if verifyContent {
+		if err := c.verifyContent(ctx, temporary, size, digest); err != nil {
+			note := "未完成文件已保留"
+			if c.dav.cleanupPartial(ctx, temporary) {
+				note = "临时文件已清理"
+			}
+			return false, fmt.Errorf("%w；%s", err, note)
+		}
 	}
-	return c.dav.finish(ctx, temporary, destination, size)
+	if err := c.dav.finish(ctx, temporary, destination, size); err != nil {
+		return false, err
+	}
+	return verifyContent, nil
 }
 
 func (c cloudDriveClient) verifyContent(ctx context.Context, relative string, size int64, digest []byte) error {
@@ -79,7 +136,7 @@ func (c cloudDriveClient) verifyContent(ctx context.Context, relative string, si
 		return err
 	}
 	if !matches {
-		return errors.New("远端文件大小或 SHA256 校验失败，不写成功记录；未完成文件已保留")
+		return errors.New("远端文件大小或 SHA256 校验失败，不写成功记录")
 	}
 	return nil
 }

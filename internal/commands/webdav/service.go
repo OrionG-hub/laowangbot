@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -21,28 +23,42 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-const headroom int64 = 256 << 20
+const (
+	headroom         int64 = 256 << 20
+	maxQueuedUploads       = 5
+	knownDirTTL            = 10 * time.Minute
+)
 
 type pageSession struct {
 	ids     []int64
 	page    int
 	expires time.Time
 	filter  string
+	label   string
 }
+
+type uploadJob struct {
+	ready    chan struct{}
+	canceled bool
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
 type service struct {
-	root       string
-	config     *store.Store[Config]
-	records    *store.Store[Records]
-	http       *http.Client
-	now        func() time.Time
-	space      func(string) (int64, error)
-	mu         sync.Mutex
-	active     context.CancelFunc
-	activeDone chan struct{}
-	closing    bool
-	sessions   map[string]*pageSession
-	knownDirs  map[string]time.Time
+	root      string
+	config    *store.Store[Config]
+	records   *store.Store[Records]
+	http      *http.Client
+	now       func() time.Time
+	space     func(string) (int64, error)
+	mu        sync.Mutex
+	active    *uploadJob
+	queue     []*uploadJob
+	closing   bool
+	sessions  map[string]*pageSession
+	knownDirs map[string]time.Time
 }
+
 type request struct {
 	args           []string
 	value          string
@@ -52,15 +68,58 @@ type request struct {
 	hide           func(context.Context) error
 	notice         func(context.Context)
 	reply          func(context.Context) (*bot.Message, error)
+	album          func(context.Context, *bot.Message) ([]*bot.Message, error)
 	name           func(*bot.Message) string
 	download       func(context.Context, *bot.MediaSource, *os.File) error
 }
 
-func newService(root string) *service {
-	return &service{root: root, config: store.New(filepath.Join(root, "data", "webdav-config.json"), func() Config { return Config{MaxFileMiB: 1024} }), records: store.New(filepath.Join(root, "data", "webdav-records.json"), func() Records { return Records{Chats: map[string]string{}, Uploads: []Record{}} }), http: &http.Client{Timeout: 2 * time.Minute}, now: time.Now, space: diskAvailable, sessions: map[string]*pageSession{}, knownDirs: map[string]time.Time{}}
+type uploadBatch struct {
+	target   string
+	folder   string
+	chatName string
+	db       Records
+	listings map[string]*dirListing
+	now      time.Time
 }
 
-const knownDirTTL = 10 * time.Minute
+type mediaItem struct {
+	msg    *bot.Message
+	source *bot.MediaSource
+}
+
+type artifactSpec struct {
+	message        *bot.Message
+	source         *bot.MediaSource
+	payload        []byte
+	date           string
+	directory      string
+	filename       string
+	progressPrefix string
+	linkedIDs      []int64
+}
+
+type artifactResult struct {
+	recordID int64
+	filename string
+	path     string
+	bytes    int64
+	sha256   string
+	fresh    bool
+	receipt  string
+}
+
+func newService(root string) *service {
+	return &service{
+		root:      root,
+		config:    store.New(filepath.Join(root, "data", "webdav-config.json"), func() Config { return Config{MaxFileMiB: 1024} }),
+		records:   store.New(filepath.Join(root, "data", "webdav-records.json"), func() Records { return Records{Chats: map[string]string{}, Uploads: []Record{}} }),
+		http:      &http.Client{Timeout: 2 * time.Minute},
+		now:       time.Now,
+		space:     diskAvailable,
+		sessions:  map[string]*pageSession{},
+		knownDirs: map[string]time.Time{},
+	}
+}
 
 func (s *service) ensureDirectory(ctx context.Context, d *davClient, target, directory string) error {
 	key := target + "\x00" + directory
@@ -88,12 +147,25 @@ func (s *service) invalidateDirectory(target, directory string) {
 	delete(s.knownDirs, target+"\x00"+directory)
 	s.mu.Unlock()
 }
+
+func (s *service) invalidateDirectoryPrefix(target, folder string) {
+	prefix := target + "\x00" + folder
+	s.mu.Lock()
+	for key := range s.knownDirs {
+		if key == prefix || strings.HasPrefix(key, prefix+"/") {
+			delete(s.knownDirs, key)
+		}
+	}
+	s.mu.Unlock()
+}
+
 func arg(args []string, i int) string {
 	if i < len(args) {
 		return args[i]
 	}
 	return ""
 }
+
 func (s *service) handle(ctx context.Context, r *request) error {
 	s.mu.Lock()
 	if s.closing {
@@ -107,21 +179,50 @@ func (s *service) handle(ctx context.Context, r *request) error {
 	action := strings.ToLower(arg(r.args, 0))
 	switch action {
 	case "help":
-		return r.edit(ctx, help(r.prefix))
+		opCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		return r.edit(opCtx, help(r.prefix))
 	case "config":
-		return s.configure(ctx, r)
+		opCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		return s.configure(opCtx, r)
 	case "cancel":
+		opCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		cancelAll := strings.EqualFold(arg(r.args, 1), "all")
 		s.mu.Lock()
-		cancel := s.active
-		s.mu.Unlock()
-		if cancel == nil {
-			return r.edit(ctx, "当前没有上传任务。")
+		active := s.active
+		var queued []*uploadJob
+		if cancelAll {
+			queued = append([]*uploadJob(nil), s.queue...)
+			s.queue = nil
+			for _, job := range queued {
+				job.canceled = true
+				close(job.ready)
+			}
 		}
-		cancel()
-		return r.edit(ctx, "已请求取消；远端可能保留 .partial- 文件，不会自动删除云端内容。")
+		remaining := len(s.queue)
+		s.mu.Unlock()
+		if active == nil && len(queued) == 0 {
+			return r.edit(opCtx, "当前没有上传或排队任务。")
+		}
+		if active != nil && active.cancel != nil {
+			active.cancel()
+		}
+		if cancelAll {
+			return r.edit(opCtx, fmt.Sprintf("已请求取消当前任务并清空 %d 个排队任务；远端可能保留未完成文件。", len(queued)))
+		}
+		if remaining > 0 {
+			return r.edit(opCtx, fmt.Sprintf("已请求取消当前任务，队列中仍有 %d 个任务等待执行（发送 .dav cancel all 可全部取消）。", remaining))
+		}
+		return r.edit(opCtx, "已请求取消当前上传；未完成的临时文件会尝试清理。")
 	case "list", "next", "prev", "page":
-		return s.list(ctx, r)
+		opCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		return s.list(opCtx, r)
 	case "info":
+		opCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
 		id, err := strconv.ParseInt(arg(r.args, 1), 10, 64)
 		if err != nil || id < 1 || len(r.args) != 2 {
 			return errors.New("用法：.dav info 记录ID")
@@ -130,12 +231,60 @@ func (s *service) handle(ctx context.Context, r *request) error {
 		if err != nil {
 			return errors.New("无法读取 WebDAV 记录")
 		}
-		for _, row := range db.Uploads {
+		var targetRow *Record
+		byID := make(map[int64]Record, len(db.Uploads))
+		for i := range db.Uploads {
+			row := db.Uploads[i]
+			byID[row.ID] = row
 			if row.ID == id {
-				return r.edit(ctx, fmt.Sprintf("☁️ <b>记录 #%d</b>\n文件：%s\n时间：%s\n会话：%s · %s\n大小：%d 字节\n路径：%s\n本地文件 SHA256：%s", row.ID, command.Escape(row.Filename), command.Escape(row.CreatedAt), command.Escape(row.ChatName), command.Code(row.ChatID), row.Bytes, command.Code("/"+row.RemotePath), command.Code(row.SHA256)))
+				targetRow = &db.Uploads[i]
 			}
 		}
-		return errors.New("记录不存在")
+		if targetRow == nil {
+			return errors.New("记录不存在")
+		}
+		linkedSet := map[int64]struct{}{}
+		for _, lid := range targetRow.LinkedIDs {
+			if lid != targetRow.ID {
+				linkedSet[lid] = struct{}{}
+			}
+		}
+		for _, other := range db.Uploads {
+			if other.ID == targetRow.ID {
+				continue
+			}
+			for _, lid := range other.LinkedIDs {
+				if lid == targetRow.ID {
+					linkedSet[other.ID] = struct{}{}
+					break
+				}
+			}
+			if other.Target == targetRow.Target && other.ChatID == targetRow.ChatID && other.MessageID == targetRow.MessageID {
+				linkedSet[other.ID] = struct{}{}
+			}
+		}
+		var linkedText string
+		if len(linkedSet) > 0 {
+			ids := make([]int64, 0, len(linkedSet))
+			for lid := range linkedSet {
+				ids = append(ids, lid)
+			}
+			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+			parts := make([]string, 0, len(ids))
+			for _, lid := range ids {
+				if other, ok := byID[lid]; ok {
+					parts = append(parts, fmt.Sprintf("<code>#%d</code> %s", other.ID, command.Escape(truncate(other.Filename, 40))))
+				}
+			}
+			if len(parts) > 0 {
+				linkedText = "\n关联记录：" + strings.Join(parts, "、")
+			}
+		}
+		kindLabel := "媒体"
+		if targetRow.Kind == "text" {
+			kindLabel = "消息 JSON"
+		}
+		return r.edit(opCtx, fmt.Sprintf("☁️ <b>记录 #%d</b>（%s）\n文件：%s\n时间：%s\n会话：%s · %s\n大小：%d 字节\n路径：%s\n本地文件 SHA256：%s%s", targetRow.ID, kindLabel, command.Escape(targetRow.Filename), command.Escape(targetRow.CreatedAt), command.Escape(targetRow.ChatName), command.Code(targetRow.ChatID), targetRow.Bytes, command.Code("/"+targetRow.RemotePath), command.Code(targetRow.SHA256), linkedText))
 	case "test":
 		c, err := s.loadConfig()
 		if err != nil {
@@ -155,37 +304,106 @@ func (s *service) handle(ctx context.Context, r *request) error {
 			if err := (cloudDriveClient{&d}).test(test); err != nil {
 				return err
 			}
-			return r.edit(ctx, "✅ WebDAV 根目录可访问，服务端声明支持 HTTP 分片续写（只读检测；实际上传仍需写入、续写和移动权限）")
+			return r.edit(test, "✅ WebDAV 根目录可访问，服务端声明支持 HTTP 分片续写（只读检测；实际上传仍需写入、续写和移动权限）")
 		}
-		return r.edit(ctx, "✅ WebDAV 根目录可访问（只读检测；实际上传还需要创建、写入和移动权限）")
+		return r.edit(test, "✅ WebDAV 根目录可访问（只读检测；实际上传还需要创建、写入和移动权限）")
 	case "":
-		s.mu.Lock()
-		if s.closing {
-			s.mu.Unlock()
-			return errors.New("WebDAV 正在关闭")
+		uploadCtx, release, err := s.acquireUploadSlot(ctx, r)
+		if err != nil {
+			return err
 		}
-		if s.active != nil {
-			s.mu.Unlock()
-			return errors.New("已有上传任务进行中，请完成后再试，或发送 .dav cancel")
-		}
-		upload, cancel := context.WithTimeout(ctx, time.Hour)
-		s.active = cancel
-		s.activeDone = make(chan struct{})
-		done := s.activeDone
-		s.mu.Unlock()
-		defer func() {
-			cancel()
-			s.mu.Lock()
-			s.active = nil
-			s.activeDone = nil
-			close(done)
-			s.mu.Unlock()
-		}()
-		return s.upload(upload, r)
+		defer release()
+		return s.upload(uploadCtx, r)
 	default:
-		return r.edit(ctx, help(r.prefix))
+		opCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		return r.edit(opCtx, help(r.prefix))
 	}
 }
+
+func (s *service) acquireUploadSlot(ctx context.Context, r *request) (context.Context, func(), error) {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return nil, nil, errors.New("WebDAV 正在关闭")
+	}
+	if s.active == nil {
+		uploadCtx, cancel := context.WithTimeout(ctx, time.Hour)
+		job := &uploadJob{ready: make(chan struct{}), cancel: cancel, done: make(chan struct{})}
+		close(job.ready)
+		s.active = job
+		s.mu.Unlock()
+		return uploadCtx, func() { s.finishJob(job) }, nil
+	}
+	if len(s.queue) >= maxQueuedUploads {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("上传队列已满（最多 %d 个排队任务），请稍后再试或发送 .dav cancel all", maxQueuedUploads)
+	}
+	job := &uploadJob{ready: make(chan struct{}), done: make(chan struct{})}
+	s.queue = append(s.queue, job)
+	pos := len(s.queue)
+	s.mu.Unlock()
+
+	editCtx, editCancel := context.WithTimeout(ctx, 5*time.Second)
+	_ = r.edit(editCtx, fmt.Sprintf("⏳ 排队中（第 %d 位）…\n发送 .dav cancel all 可取消全部排队任务。", pos))
+	editCancel()
+
+	select {
+	case <-job.ready:
+		s.mu.Lock()
+		if job.canceled || s.closing || s.active != job {
+			wasActive := s.active == job
+			s.mu.Unlock()
+			if wasActive {
+				s.finishJob(job)
+			}
+			if s.closing {
+				return nil, nil, errors.New("WebDAV 正在关闭")
+			}
+			return nil, nil, context.Canceled
+		}
+		uploadCtx, cancel := context.WithTimeout(ctx, time.Hour)
+		job.cancel = cancel
+		s.mu.Unlock()
+		return uploadCtx, func() { s.finishJob(job) }, nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		if s.active == job {
+			// Promoted concurrently with ctx cancellation; release slot cleanly.
+			s.mu.Unlock()
+			s.finishJob(job)
+			return nil, nil, ctx.Err()
+		}
+		for i, queued := range s.queue {
+			if queued == job {
+				s.queue = append(s.queue[:i], s.queue[i+1:]...)
+				break
+			}
+		}
+		job.canceled = true
+		s.mu.Unlock()
+		return nil, nil, ctx.Err()
+	}
+}
+
+func (s *service) finishJob(job *uploadJob) {
+	if job.cancel != nil {
+		job.cancel()
+	}
+	s.mu.Lock()
+	if s.active == job {
+		s.active = nil
+		if !s.closing && len(s.queue) > 0 {
+			next := s.queue[0]
+			s.queue = s.queue[1:]
+			s.active = next
+			close(next.ready)
+		}
+	}
+	close(job.done)
+	s.mu.Unlock()
+}
+
 func (s *service) loadConfig() (Config, error) {
 	c, err := s.config.Read()
 	if err == nil {
@@ -196,6 +414,7 @@ func (s *service) loadConfig() (Config, error) {
 	}
 	return c, nil
 }
+
 func (s *service) configure(ctx context.Context, r *request) error {
 	field := arg(r.args, 1)
 	value := r.value
@@ -219,8 +438,8 @@ func (s *service) configure(ctx context.Context, r *request) error {
 		}
 	}
 	defer unlock()
-	if s.active != nil {
-		return errors.New("上传过程中不能修改配置，请等待完成")
+	if s.active != nil || len(s.queue) > 0 {
+		return errors.New("上传或排队过程中不能修改配置，请等待完成")
 	}
 	c, err := s.config.Read()
 	if err != nil {
@@ -235,11 +454,15 @@ func (s *service) configure(ctx context.Context, r *request) error {
 		if mode == "" {
 			mode = "webdav"
 		}
+		verify := c.CloudDriveVerify
+		if verify == "" {
+			verify = "chunked"
+		}
 		limit := fmt.Sprintf("%d MiB", c.MaxFileMiB)
 		if c.MaxFileMiB == 0 {
 			limit = "不限（保留本机磁盘保护）"
 		}
-		summary := "🔐 <b>WebDAV 配置</b>\n地址：" + command.Escape(c.URL) + "\n用户名：" + command.Escape(c.Username) + "\n密码：" + password + "\n上传模式：" + command.Escape(mode) + "\n单文件上限：" + limit + "\n\n" + command.Code(r.prefix+"dav config url https://example.com/dav") + "\n" + command.Code(r.prefix+"dav config user 用户名") + "\n" + command.Code(r.prefix+"dav config pass 密码") + "\n" + command.Code(r.prefix+"dav config limit 0") + "\n\n" + command.Code(r.prefix+"dav config mode webdav") + "\n普通 WebDAV（默认）：整文件上传，受服务端及 CDN 大小限制。\n" + command.Code(r.prefix+"dav config mode clouddrive") + "\nCloudDrive：HTTP 按 80 MB 分片，需支持分片续写；无需 Token。\n两种模式均使用 WebDAV 账号密码；CDN 需放行 WebDAV 请求并关闭该路径的人机验证。\n" + command.Code(r.prefix+"dav test") + " 只读检查连接。\n保存立即生效；凭据经 Telegram 云聊天传输，隐藏命令不能保证清除其他客户端缓存。"
+		summary := "🔐 <b>WebDAV 配置</b>\n地址：" + command.Escape(c.URL) + "\n用户名：" + command.Escape(c.Username) + "\n密码：" + password + "\n上传模式：" + command.Escape(mode) + "\nCloudDrive 校验：" + command.Escape(verify) + "\n单文件上限：" + limit + "\n\n" + command.Code(r.prefix+"dav config url https://example.com/dav") + "\n" + command.Code(r.prefix+"dav config user 用户名") + "\n" + command.Code(r.prefix+"dav config pass 密码") + "\n" + command.Code(r.prefix+"dav config limit 0") + "\n" + command.Code(r.prefix+"dav config verify chunked") + "（可选 chunked / off / on）\n\n" + command.Code(r.prefix+"dav config mode webdav") + "\n普通 WebDAV（默认）：整文件上传，受服务端及 CDN 大小限制。\n" + command.Code(r.prefix+"dav config mode clouddrive") + "\nCloudDrive：≤80 MB 走单次 PUT，>80 MB 按 80 MB HTTP 分片续写；无需 Token。\n两种模式均使用 WebDAV 账号密码；CDN 需放行 WebDAV 请求并关闭该路径的人机验证。\n" + command.Code(r.prefix+"dav test") + " 只读检查连接。\n保存立即生效；凭据经 Telegram 云聊天传输，隐藏命令不能保证清除其他客户端缓存。"
 		unlock()
 		return r.edit(ctx, summary)
 	}
@@ -264,7 +487,7 @@ func (s *service) configure(ctx context.Context, r *request) error {
 		c.Username = value
 	case "pass":
 		c.Password = value
-	case "mode", "cdtoken", "cdroot":
+	case "mode", "cdtoken", "cdroot", "verify":
 		candidate := c
 		switch field {
 		case "mode":
@@ -273,6 +496,8 @@ func (s *service) configure(ctx context.Context, r *request) error {
 			candidate.CloudDriveToken = value
 		case "cdroot":
 			candidate.CloudDriveRoot = strings.TrimSpace(value)
+		case "verify":
+			candidate.CloudDriveVerify = strings.ToLower(strings.TrimSpace(value))
 		}
 		// Validate incremental settings before URL and DAV credentials are configured.
 		check := candidate
@@ -284,7 +509,7 @@ func (s *service) configure(ctx context.Context, r *request) error {
 		if e != nil {
 			return e
 		}
-		c.UploadMode, c.CloudDriveToken, c.CloudDriveRoot = candidate.UploadMode, candidate.CloudDriveToken, checked.CloudDriveRoot
+		c.UploadMode, c.CloudDriveToken, c.CloudDriveRoot, c.CloudDriveVerify = candidate.UploadMode, candidate.CloudDriveToken, checked.CloudDriveRoot, candidate.CloudDriveVerify
 	case "limit":
 		n, e := strconv.ParseInt(value, 10, 64)
 		if e != nil || n < 0 || n > 4096 {
@@ -292,7 +517,7 @@ func (s *service) configure(ctx context.Context, r *request) error {
 		}
 		c.MaxFileMiB = n
 	default:
-		return errors.New("支持 url / user / pass / limit / mode / cdtoken / cdroot")
+		return errors.New("支持 url / user / pass / limit / mode / verify / cdtoken / cdroot")
 	}
 	if err := s.config.Update(func(saved *Config) error { *saved = c; return nil }); err != nil {
 		return errors.New("WebDAV 配置保存失败")
@@ -306,6 +531,7 @@ func (s *service) configure(ctx context.Context, r *request) error {
 	unlock()
 	return r.edit(ctx, "✅ 已保存 "+field+"，无需重启。")
 }
+
 func (s *service) list(ctx context.Context, r *request) error {
 	db, err := s.records.Read()
 	if err != nil {
@@ -318,17 +544,41 @@ func (s *service) list(ctx context.Context, r *request) error {
 			delete(s.sessions, key)
 		}
 	}
-	action := arg(r.args, 0)
+	action := strings.ToLower(arg(r.args, 0))
 	session := s.sessions[r.chatID]
 	if action == "list" {
-		filter := arg(r.args, 1)
-		if len(r.args) > 2 || (filter != "" && !validDate(filter)) {
-			s.mu.Unlock()
-			return errors.New("用法：.dav list 或 .dav list YYYY-MM-DD（北京时间上传日期）")
+		filter := strings.TrimSpace(strings.Join(r.args[1:], " "))
+		label := "全部"
+		mode := "all"
+		switch {
+		case filter == "":
+		case validDate(filter):
+			mode = "date"
+			label = filter
+		case strings.EqualFold(filter, "here"):
+			mode = "here"
+			label = "当前会话"
+		default:
+			mode = "keyword"
+			label = "搜索: " + filter
 		}
-		session = &pageSession{page: 1, expires: now.Add(5 * time.Minute), filter: filter}
+		needle := strings.ToLower(filter)
+		session = &pageSession{page: 1, expires: now.Add(5 * time.Minute), filter: filter, label: label}
 		for _, row := range db.Uploads {
-			if filter == "" || row.Date == filter {
+			match := false
+			switch mode {
+			case "all":
+				match = true
+			case "date":
+				match = row.Date == filter
+			case "here":
+				match = row.ChatID == r.chatID
+			case "keyword":
+				match = strings.Contains(strings.ToLower(row.Filename), needle) ||
+					strings.Contains(strings.ToLower(row.ChatName), needle) ||
+					strings.Contains(strings.ToLower(row.RemotePath), needle)
+			}
+			if match {
 				session.ids = append(session.ids, row.ID)
 			}
 		}
@@ -376,19 +626,88 @@ func (s *service) list(ctx context.Context, r *request) error {
 	for _, id := range pageIDs {
 		row, ok := records[id]
 		if ok {
-			rows = append(rows, fmt.Sprintf("<code>#%d</code> %s\n%s · %.2f MiB · %s", row.ID, command.Escape(truncate(row.Filename, 70)), row.Date, float64(row.Bytes)/(1<<20), command.Escape(truncate(row.ChatName, 30))))
+			icon := "📎"
+			if row.Kind == "text" {
+				icon = "📝"
+			}
+			rows = append(rows, fmt.Sprintf("%s <code>#%d</code> %s\n%s · %.2f MiB · %s", icon, row.ID, command.Escape(truncate(row.Filename, 70)), row.Date, float64(row.Bytes)/(1<<20), command.Escape(truncate(row.ChatName, 30))))
 		}
 	}
 	if len(rows) == 0 {
 		rows = []string{"暂无记录"}
 	}
-	filter := copySession.filter
-	if filter == "" {
-		filter = "全部"
+	label := copySession.label
+	if label == "" {
+		label = "全部"
 	}
-	return r.edit(ctx, fmt.Sprintf("☁️ <b>上传记录 · %s</b>\n共 %d 条 · 第 %d/%d 页 · 每页10条\n\n%s\n\n%s / %s / %s\n详情：%s\n剩余 %d 秒，翻页不续期。", filter, len(copySession.ids), copySession.page, max(1, (len(copySession.ids)+9)/10), strings.Join(rows, "\n\n"), command.Code(r.prefix+"dav next"), command.Code(r.prefix+"dav prev"), command.Code(r.prefix+"dav page 页码"), command.Code(r.prefix+"dav info ID"), max(0, int(copySession.expires.Sub(now).Seconds()))))
+	return r.edit(ctx, fmt.Sprintf("☁️ <b>上传记录 · %s</b>\n共 %d 条 · 第 %d/%d 页 · 每页10条\n\n%s\n\n%s / %s / %s\n详情：%s\n剩余 %d 秒，翻页不续期。", command.Escape(label), len(copySession.ids), copySession.page, max(1, (len(copySession.ids)+9)/10), strings.Join(rows, "\n\n"), command.Code(r.prefix+"dav next"), command.Code(r.prefix+"dav prev"), command.Code(r.prefix+"dav page 页码"), command.Code(r.prefix+"dav info ID"), max(0, int(copySession.expires.Sub(now).Seconds()))))
 }
+
 func truncate(value string, n int) string { r := []rune(value); return string(r[:min(n, len(r))]) }
+
+var mimeExtensions = map[string]string{
+	"image/jpeg":               ".jpg",
+	"image/png":                ".png",
+	"image/webp":               ".webp",
+	"image/gif":                ".gif",
+	"video/mp4":                ".mp4",
+	"video/webm":               ".webm",
+	"video/quicktime":          ".mov",
+	"video/x-matroska":         ".mkv",
+	"audio/ogg":                ".ogg",
+	"audio/opus":               ".opus",
+	"audio/mpeg":               ".mp3",
+	"audio/mp4":                ".m4a",
+	"audio/x-m4a":              ".m4a",
+	"audio/flac":               ".flac",
+	"application/pdf":          ".pdf",
+	"application/x-tgsticker":  ".tgs",
+	"application/x-tg-sticker": ".tgs",
+	"application/zip":          ".zip",
+	"text/plain":               ".txt",
+}
+
+func fallbackFilename(message *bot.Message, source *bot.MediaSource) string {
+	if source.FileName != "" {
+		return safeName(source.FileName, 110)
+	}
+	ext := mimeExtensions[strings.ToLower(strings.TrimSpace(source.MimeType))]
+	if ext == "" && source.MimeType != "" {
+		if exts, err := mime.ExtensionsByType(source.MimeType); err == nil && len(exts) > 0 {
+			ext = exts[0]
+		}
+	}
+	if ext == "" {
+		ext = ".bin"
+	}
+	fileKind := "media"
+	if source.Photo {
+		fileKind = "photo"
+		ext = ".jpg"
+	} else {
+		for _, attr := range source.Attributes {
+			switch a := attr.(type) {
+			case *tg.DocumentAttributeAudio:
+				if a.Voice {
+					fileKind = "voice"
+				} else {
+					fileKind = "audio"
+				}
+			case *tg.DocumentAttributeVideo:
+				if a.RoundMessage {
+					fileKind = "videonote"
+				} else {
+					fileKind = "video"
+				}
+			case *tg.DocumentAttributeSticker:
+				fileKind = "sticker"
+			case *tg.DocumentAttributeAnimated:
+				fileKind = "gif"
+			}
+		}
+	}
+	return safeName(fmt.Sprintf("%s_%d%s", fileKind, message.ID, ext), 110)
+}
 
 func (s *service) upload(ctx context.Context, r *request) error {
 	c, err := s.loadConfig()
@@ -402,38 +721,196 @@ func (s *service) upload(ctx context.Context, r *request) error {
 	if message == nil || message.Raw == nil {
 		return errors.New("请回复一条文本、图片、视频、语音或文件消息后发送 .dav")
 	}
-	source, hasMedia := bot.SourceOf(message.Raw)
-	if !hasMedia && !textMessageSupported(message) {
-		return errors.New("请回复一条文本、图片、视频、语音或文件消息；不处理其他媒体和整组相册")
-	}
-	var results []string
-	uploaded := false
-	if hasMedia {
-		result, fresh, err := s.uploadArtifact(ctx, r, c, message, source, nil)
-		if err != nil {
-			return err
+
+	members := []*bot.Message{message}
+	var groupedID int64
+	if gid, ok := message.Raw.GetGroupedID(); ok && gid != 0 {
+		groupedID = gid
+		if r.album != nil {
+			if fetched, err := r.album(ctx, message); err == nil && len(fetched) > 0 {
+				members = fetched
+			}
 		}
-		results = append(results, result)
-		uploaded = uploaded || fresh
 	}
-	if message.Text != "" {
-		payload, err := messageJSON(message, source)
+
+	var mediaItems []mediaItem
+	for _, m := range members {
+		if src, ok := bot.SourceOf(m.Raw); ok {
+			mediaItems = append(mediaItems, mediaItem{msg: m, source: src})
+		}
+	}
+	if len(mediaItems) == 0 && !textMessageSupported(message) {
+		return errors.New("请回复一条文本、图片、视频、语音或文件消息；不处理其他媒体")
+	}
+
+	target := fmt.Sprintf("%x", sha256.Sum256([]byte(c.URL+"\x00"+c.Username)))
+	chatName := r.name(message)
+	d := davClient{c, s.http}
+	_, channel := message.Peer.(*tg.PeerChannel)
+	_, group := message.Peer.(*tg.PeerChat)
+	folder, db, err := s.chatFolder(ctx, &d, message.ChatID, chatName, target, channel || group)
+	if err != nil {
+		return err
+	}
+	if chatName == "" {
+		chatName = "会话"
+	}
+	batch := &uploadBatch{
+		target:   target,
+		folder:   folder,
+		chatName: chatName,
+		db:       db,
+		listings: map[string]*dirListing{},
+		now:      s.now(),
+	}
+
+	if len(mediaItems) == 0 {
+		date := dateKey(batch.now)
+		directory := folder + "/" + strings.ReplaceAll(date, "-", "/") + "/messages"
+		payload, err := messageJSON(message, message.Text, nil, 0, nil)
 		if err != nil {
 			return errors.New("无法生成消息 JSON")
 		}
-		result, fresh, err := s.uploadArtifact(ctx, r, c, message, nil, payload)
+		res, err := s.uploadArtifact(ctx, r, c, &d, batch, artifactSpec{
+			message:   message,
+			payload:   payload,
+			date:      date,
+			directory: directory,
+			filename:  textArchiveFilename(message),
+		})
 		if err != nil {
-			if hasMedia {
-				return fmt.Errorf("媒体已有成功记录，消息 JSON 归档失败：%w；回复同一消息重试 .dav 可补传 JSON", err)
-			}
 			return err
 		}
-		if !hasMedia {
-			results = append(results, result)
+		if err := r.edit(ctx, res.receipt); err != nil {
+			return err
 		}
-		uploaded = uploaded || fresh
+		if res.fresh && r.notice != nil {
+			r.notice(ctx)
+		}
+		return nil
 	}
-	if err := r.edit(ctx, strings.Join(results, "\n\n")); err != nil {
+
+	// Shared directory across all items in this message/album: reuse existing
+	// media record's date and directory so cross-midnight retries stay paired.
+	date := dateKey(batch.now)
+	directory := folder + "/" + strings.ReplaceAll(date, "-", "/")
+	foundDir := false
+	for _, item := range mediaItems {
+		for i := len(batch.db.Uploads) - 1; i >= 0; i-- {
+			row := batch.db.Uploads[i]
+			if row.Target == target && row.ChatID == item.msg.ChatID && row.MessageID == item.msg.ID && row.Kind == "" {
+				if dir := path.Dir(row.RemotePath); dir != "" && dir != "." {
+					date = row.Date
+					directory = dir
+					foundDir = true
+					break
+				}
+			}
+		}
+		if foundDir {
+			break
+		}
+	}
+
+	var (
+		archived   []archivedMedia
+		mediaTypes []string
+		mediaIDs   []int64
+		results    []artifactResult
+		freshCount int
+		existCount int
+		totalBytes int64
+	)
+	for idx, item := range mediaItems {
+		prefix := ""
+		if len(mediaItems) > 1 {
+			prefix = fmt.Sprintf("[%d/%d] ", idx+1, len(mediaItems))
+		}
+		res, err := s.uploadArtifact(ctx, r, c, &d, batch, artifactSpec{
+			message:        item.msg,
+			source:         item.source,
+			date:           date,
+			directory:      directory,
+			filename:       fallbackFilename(item.msg, item.source),
+			progressPrefix: prefix,
+		})
+		if err != nil {
+			return err
+		}
+		results = append(results, res)
+		mediaIDs = append(mediaIDs, res.recordID)
+		mediaTypes = append(mediaTypes, mediaTypeOf(item.source))
+		totalBytes += res.bytes
+		if res.fresh {
+			freshCount++
+		} else {
+			existCount++
+		}
+		archived = append(archived, archivedMedia{
+			File:      path.Base(res.path),
+			Size:      res.bytes,
+			SHA256:    res.sha256,
+			MessageID: item.msg.ID,
+			RecordID:  res.recordID,
+		})
+	}
+
+	// Combine distinct non-empty captions from the message / album.
+	var (
+		anchorMsg *bot.Message
+		captions  []string
+		seenText  = map[string]bool{}
+	)
+	for _, m := range members {
+		if m.Text != "" {
+			if anchorMsg == nil {
+				anchorMsg = m
+			}
+			if !seenText[m.Text] {
+				seenText[m.Text] = true
+				captions = append(captions, m.Text)
+			}
+		}
+	}
+
+	uploaded := freshCount > 0
+	if anchorMsg != nil {
+		combinedText := strings.Join(captions, "\n\n")
+		payload, err := messageJSON(anchorMsg, combinedText, mediaTypes, groupedID, archived)
+		if err != nil {
+			return errors.New("无法生成消息 JSON")
+		}
+		sidecarName := archived[0].File + ".json"
+		jsonRes, err := s.uploadArtifact(ctx, r, c, &d, batch, artifactSpec{
+			message:   anchorMsg,
+			payload:   payload,
+			date:      date,
+			directory: directory,
+			filename:  sidecarName,
+			linkedIDs: mediaIDs,
+		})
+		if err != nil {
+			return fmt.Errorf("媒体已有成功记录，消息 JSON 归档失败：%w；回复同一消息重试 .dav 可补传 JSON", err)
+		}
+		uploaded = uploaded || jsonRes.fresh
+	}
+
+	var output string
+	if len(results) == 1 {
+		output = results[0].receipt
+	} else {
+		var lines []string
+		lines = append(lines, fmt.Sprintf("✅ 相册归档完成（新上传 %d / 已有 %d · 共 %.2f MiB）", freshCount, existCount, float64(totalBytes)/(1<<20)))
+		for _, res := range results {
+			mark := "新"
+			if !res.fresh {
+				mark = "已有"
+			}
+			lines = append(lines, fmt.Sprintf("• [%s] <code>#%d</code> %s", mark, res.recordID, command.Code("/"+res.path)))
+		}
+		output = strings.Join(lines, "\n")
+	}
+	if err := r.edit(ctx, output); err != nil {
 		return err
 	}
 	if uploaded && r.notice != nil {
@@ -442,117 +919,98 @@ func (s *service) upload(ctx context.Context, r *request) error {
 	return nil
 }
 
-// Each artifact is committed independently so a failed caption can be retried
-// without downloading or uploading its already archived media again.
-func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, message *bot.Message, source *bot.MediaSource, payload []byte) (string, bool, error) {
+// Each artifact is committed independently so a failed caption or album item
+// can be retried without downloading or uploading already archived media again.
+func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, d *davClient, batch *uploadBatch, spec artifactSpec) (artifactResult, error) {
 	kind := ""
-	if payload != nil {
+	source := spec.source
+	if spec.payload != nil {
 		kind = "text"
-		source = &bot.MediaSource{FileName: fmt.Sprintf("message_%d.json", message.ID), Size: int64(len(payload))}
+		source = &bot.MediaSource{FileName: spec.filename, Size: int64(len(spec.payload))}
 	}
 	limit := int64(0)
 	if c.MaxFileMiB > 0 {
 		limit = c.MaxFileMiB << 20
 	}
-	target := fmt.Sprintf("%x", sha256.Sum256([]byte(c.URL+"\x00"+c.Username)))
-	name := r.name(message)
-	d := davClient{c, s.http}
-	_, channel := message.Peer.(*tg.PeerChannel)
-	_, group := message.Peer.(*tg.PeerChat)
-	folder, db, err := s.chatFolder(ctx, &d, message.ChatID, name, target, channel || group)
-	if err != nil {
-		return "", false, err
-	}
-	if name == "" {
-		name = "会话"
-	}
-	for i := len(db.Uploads) - 1; i >= 0; i-- {
-		row := db.Uploads[i]
-		if row.Target == target && row.ChatID == message.ChatID && row.MessageID == message.ID && row.Kind == kind {
-			return fmt.Sprintf("ℹ️ 此消息已有上传记录 #%d（未重新上传）。\n%s", row.ID, command.Code(row.RemotePath)), false, nil
+	for i := len(batch.db.Uploads) - 1; i >= 0; i-- {
+		row := batch.db.Uploads[i]
+		if row.Target == batch.target && row.ChatID == spec.message.ChatID && row.MessageID == spec.message.ID && row.Kind == kind {
+			if len(spec.linkedIDs) > 0 {
+				s.linkRecords(row.ID, spec.linkedIDs)
+			}
+			return artifactResult{
+				recordID: row.ID,
+				filename: row.Filename,
+				path:     row.RemotePath,
+				bytes:    row.Bytes,
+				sha256:   row.SHA256,
+				fresh:    false,
+				receipt:  fmt.Sprintf("ℹ️ 此消息已有上传记录 #%d（未重新上传）。\n%s", row.ID, command.Code(row.RemotePath)),
+			}, nil
 		}
 	}
 	if source.Size < 0 || (limit > 0 && source.Size > limit) {
-		return "", false, errors.New("文件超过配置上限")
+		return artifactResult{}, errors.New("文件超过配置上限")
 	}
-	basename := source.FileName
-	if basename == "" {
-		ext := map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "video/mp4": ".mp4", "video/webm": ".webm", "audio/ogg": ".ogg", "audio/mpeg": ".mp3", "application/x-tgsticker": ".tgs"}[source.MimeType]
-		if ext == "" {
-			ext = ".bin"
-		}
-		fileKind := "media"
-		if source.Photo {
-			fileKind = "photo"
-			ext = ".jpg"
-		}
-		basename = fmt.Sprintf("%s_%d%s", fileKind, message.ID, ext)
-	}
-	basename = safeName(basename, 110)
+	basename := safeName(spec.filename, 120)
 
 	var (
 		local  string
-		bytes  int64
+		size   int64
 		digest []byte
 	)
-	inMemory := kind == "text" && c.UploadMode != "clouddrive"
+	inMemory := kind == "text"
 	if inMemory {
-		bytes = int64(len(payload))
-		if bytes == 0 || (limit > 0 && bytes > limit) {
-			return "", false, errors.New("Telegram 下载文件大小校验失败")
+		size = int64(len(spec.payload))
+		if size == 0 || (limit > 0 && size > limit) {
+			return artifactResult{}, errors.New("消息 JSON 大小校验失败")
 		}
-		sum := sha256.Sum256(payload)
+		sum := sha256.Sum256(spec.payload)
 		digest = sum[:]
 	} else {
 		tempRoot := filepath.Join(s.root, "temp")
 		if err := os.MkdirAll(tempRoot, 0700); err != nil {
-			return "", false, errors.New("无法创建部署目录下的临时目录")
+			return artifactResult{}, errors.New("无法创建部署目录下的临时目录")
 		}
 		if err := s.checkSpace(tempRoot, max(source.Size, 64<<20)); err != nil {
-			return "", false, err
+			return artifactResult{}, err
 		}
 		temp, err := os.MkdirTemp(tempRoot, "webdav-")
 		if err != nil {
-			return "", false, errors.New("无法创建本地临时目录")
+			return artifactResult{}, errors.New("无法创建本地临时目录")
 		}
 		defer os.RemoveAll(temp)
 		local = filepath.Join(temp, "media")
 		file, err := os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {
-			return "", false, errors.New("无法创建临时媒体文件")
+			return artifactResult{}, errors.New("无法创建临时媒体文件")
 		}
 		defer file.Close()
-		if kind == "text" {
-			if _, err := file.Write(payload); err != nil {
-				return "", false, errors.New("无法写入消息 JSON 临时文件")
-			}
-		} else {
-			if err := r.edit(ctx, "⬇️ 正在从 Telegram 下载\n"+command.Code(basename)); err != nil {
-				return "", false, err
-			}
-			if err := s.download(ctx, r, source, file, temp, limit); err != nil {
-				return "", false, err
-			}
+		if err := r.edit(ctx, spec.progressPrefix+"⬇️ 正在从 Telegram 下载\n"+command.Code(basename)); err != nil {
+			return artifactResult{}, err
+		}
+		if err := s.download(ctx, r, source, file, temp, limit, spec.progressPrefix); err != nil {
+			return artifactResult{}, err
 		}
 		stat, err := file.Stat()
 		if err != nil {
-			return "", false, errors.New("无法读取下载文件大小")
+			return artifactResult{}, errors.New("无法读取下载文件大小")
 		}
-		bytes = stat.Size()
-		if bytes == 0 || (limit > 0 && bytes > limit) || (source.Size > 0 && bytes != source.Size) {
-			return "", false, errors.New("Telegram 下载文件大小校验失败")
+		size = stat.Size()
+		if size == 0 || (limit > 0 && size > limit) || (source.Size > 0 && size != source.Size) {
+			return artifactResult{}, errors.New("Telegram 下载文件大小校验失败")
 		}
 		if err := s.checkSpace(temp, 0); err != nil {
-			return "", false, err
+			return artifactResult{}, err
 		}
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
-			return "", false, errors.New("无法读取下载文件")
+			return artifactResult{}, errors.New("无法读取下载文件")
 		}
 		hash := sha256.New()
-		buffer := make([]byte, 64<<10)
+		buffer := make([]byte, 256<<10)
 		for {
 			if ctx.Err() != nil {
-				return "", false, ctx.Err()
+				return artifactResult{}, ctx.Err()
 			}
 			n, e := file.Read(buffer)
 			if n > 0 {
@@ -562,78 +1020,164 @@ func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, mess
 				break
 			}
 			if e != nil {
-				return "", false, errors.New("下载文件校验失败")
+				return artifactResult{}, errors.New("下载文件校验失败")
 			}
 		}
 		if err := file.Close(); err != nil {
-			return "", false, errors.New("关闭临时文件失败")
+			return artifactResult{}, errors.New("关闭临时文件失败")
 		}
 		digest = hash.Sum(nil)
 	}
-	date := dateKey(s.now())
-	directory := folder + "/" + strings.ReplaceAll(date, "-", "/")
-	if err := r.edit(ctx, "⬆️ 正在创建目录并上传 WebDAV…"); err != nil {
-		return "", false, err
+
+	if err := r.edit(ctx, spec.progressPrefix+"⬆️ 正在创建目录并上传 WebDAV…"); err != nil {
+		return artifactResult{}, err
 	}
-	if err := s.ensureDirectory(ctx, &d, target, directory); err != nil {
-		return "", false, err
+	if err := s.ensureDirectory(ctx, d, batch.target, spec.directory); err != nil {
+		return artifactResult{}, err
 	}
-	destination, err := d.destination(ctx, directory, basename, bytes, digest, target, db.Uploads)
+	listing := batch.listings[spec.directory]
+	destination, listing, err := d.destination(ctx, spec.directory, basename, size, digest, batch.target, batch.db.Uploads, listing)
+	if listing != nil {
+		batch.listings[spec.directory] = listing
+	}
 	var duplicate *duplicateFileError
 	recovered := kind == "text" && errors.As(err, &duplicate)
 	if recovered {
-		// destination has read the complete remote JSON and verified its SHA256
-		// and size. A previous MOVE may have succeeded before confirmation failed.
+		// destination verified the remote JSON size and SHA256. A previous
+		// MOVE may have succeeded before confirmation failed.
 		destination = duplicate.path
 	} else if err != nil {
-		return "", false, err
+		return artifactResult{}, err
 	}
+
+	verifiedSHA := false
 	if recovered {
-		err = d.verify(ctx, destination, bytes)
+		err = d.verify(ctx, destination, size)
 	} else if inMemory {
-		err = d.uploadBytes(ctx, payload, destination)
+		err = d.uploadBytes(ctx, spec.payload, destination)
 	} else if c.UploadMode == "clouddrive" {
-		err = (cloudDriveClient{&d}).upload(ctx, local, destination, bytes, digest, func(done, total int64) {
+		verifiedSHA, err = (cloudDriveClient{d}).upload(ctx, local, destination, size, digest, c.CloudDriveVerify, func(done, total int64) {
 			update, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
 			parts := (total + cloudDriveChunkSize - 1) / cloudDriveChunkSize
 			part := min(parts, (done+cloudDriveChunkSize-1)/cloudDriveChunkSize)
-			phase := fmt.Sprintf("⬆️ CloudDrive 分片：%d/%d · 每片最大80 MB\n已确认 %.1f / %.1f MiB", part, parts, float64(done)/(1<<20), float64(total)/(1<<20))
-			if done == total {
-				phase = fmt.Sprintf("⬆️ 分片写入完成（%d/%d），正在读取远端内容并核验归档…", parts, parts)
+			var phase string
+			if parts <= 1 {
+				pct := float64(done) * 100 / float64(max(1, total))
+				phase = fmt.Sprintf("%s⬆️ 上传中 · %.1f / %.1f MiB (%.0f%%)", spec.progressPrefix, float64(done)/(1<<20), float64(total)/(1<<20), pct)
+			} else if done == total {
+				phase = fmt.Sprintf("%s⬆️ 分片写入完成（%d/%d），正在核验归档…", spec.progressPrefix, parts, parts)
+			} else {
+				phase = fmt.Sprintf("%s⬆️ CloudDrive 分片：%d/%d · 每片最大80 MB\n已确认 %.1f / %.1f MiB", spec.progressPrefix, part, parts, float64(done)/(1<<20), float64(total)/(1<<20))
 			}
 			_ = r.edit(update, phase)
 		})
 	} else {
-		err = d.upload(ctx, local, destination, bytes)
+		err = d.upload(ctx, local, destination, size, func(done, total int64, rate float64) {
+			update, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			pct := float64(done) * 100 / float64(max(1, total))
+			_ = r.edit(update, fmt.Sprintf("%s⬆️ 上传中 · %.1f / %.1f MiB (%.0f%%) · %.2f MiB/s", spec.progressPrefix, float64(done)/(1<<20), float64(total)/(1<<20), pct, rate/(1<<20)))
+		})
 	}
 	if err != nil {
-		s.invalidateDirectory(target, directory)
-		return "", false, err
+		s.invalidateDirectory(batch.target, spec.directory)
+		delete(batch.listings, spec.directory)
+		return artifactResult{}, err
 	}
 	if ctx.Err() != nil {
-		return "", false, ctx.Err()
+		return artifactResult{}, ctx.Err()
 	}
-	row := Record{Date: date, ChatID: message.ChatID, ChatName: name, MessageID: message.ID, Filename: basename, RemotePath: destination, Bytes: bytes, SHA256: fmt.Sprintf("%x", digest), CreatedAt: s.now().UTC().Format(time.RFC3339Nano), Target: target, Kind: kind}
+
+	if l := batch.listings[spec.directory]; l != nil {
+		base := path.Base(destination)
+		l.occupied[base] = true
+		l.sizes[base] = size
+	}
+
+	hexSHA := fmt.Sprintf("%x", digest)
+	row := Record{
+		Date:       spec.date,
+		ChatID:     spec.message.ChatID,
+		ChatName:   batch.chatName,
+		MessageID:  spec.message.ID,
+		Filename:   path.Base(destination),
+		RemotePath: destination,
+		Bytes:      size,
+		SHA256:     hexSHA,
+		CreatedAt:  s.now().UTC().Format(time.RFC3339Nano),
+		Target:     batch.target,
+		Kind:       kind,
+		LinkedIDs:  append([]int64(nil), spec.linkedIDs...),
+	}
 	if err := s.records.Update(func(db *Records) error {
 		for _, prev := range db.Uploads {
 			row.ID = max(row.ID, prev.ID)
 		}
 		row.ID++
 		db.Uploads = append(db.Uploads, row)
+		if len(spec.linkedIDs) > 0 {
+			addLinks(db, row.ID, spec.linkedIDs)
+		}
 		return nil
 	}); err != nil {
 		if kind == "text" {
-			return "", false, errors.New("消息 JSON 已上传并核验，但本地记录保存失败；请检查磁盘后重试 .dav 恢复记录")
+			return artifactResult{}, errors.New("消息 JSON 已上传并核验，但本地记录保存失败；请检查磁盘后重试 .dav 恢复记录")
 		}
-		return "", false, errors.New("远端已上传并核验，但本地记录保存失败，请检查磁盘；请勿直接重复上传")
+		return artifactResult{}, errors.New("远端已上传并核验，但本地记录保存失败，请检查磁盘；请勿直接重复上传")
 	}
+	batch.db.Uploads = append(batch.db.Uploads, row)
+
 	verified := "远端文件大小"
-	if c.UploadMode == "clouddrive" {
+	if verifiedSHA {
 		verified = "远端文件大小及 SHA256"
 	}
-	return fmt.Sprintf("✅ 已上传并核验%s\n记录 <code>#%d</code> · %.2f MiB\n%s", verified, row.ID, float64(bytes)/(1<<20), command.Code("/"+destination)), true, nil
+	return artifactResult{
+		recordID: row.ID,
+		filename: row.Filename,
+		path:     destination,
+		bytes:    size,
+		sha256:   hexSHA,
+		fresh:    true,
+		receipt:  fmt.Sprintf("✅ 已上传并核验%s\n记录 <code>#%d</code> · %.2f MiB\n%s", verified, row.ID, float64(size)/(1<<20), command.Code("/"+destination)),
+	}, nil
 }
+
+func appendUniqueID(ids []int64, id int64) []int64 {
+	for _, existing := range ids {
+		if existing == id {
+			return ids
+		}
+	}
+	return append(ids, id)
+}
+
+func addLinks(db *Records, id int64, linked []int64) {
+	want := make(map[int64]struct{}, len(linked))
+	for _, lid := range linked {
+		if lid > 0 && lid != id {
+			want[lid] = struct{}{}
+		}
+	}
+	for i := range db.Uploads {
+		row := &db.Uploads[i]
+		if _, ok := want[row.ID]; ok {
+			row.LinkedIDs = appendUniqueID(row.LinkedIDs, id)
+		} else if row.ID == id {
+			for lid := range want {
+				row.LinkedIDs = appendUniqueID(row.LinkedIDs, lid)
+			}
+		}
+	}
+}
+
+func (s *service) linkRecords(id int64, linked []int64) {
+	_ = s.records.Update(func(db *Records) error {
+		addLinks(db, id, linked)
+		return nil
+	})
+}
+
 func (s *service) checkSpace(path string, remaining int64) error {
 	available, err := s.space(path)
 	if err != nil {
@@ -644,7 +1188,8 @@ func (s *service) checkSpace(path string, remaining int64) error {
 	}
 	return nil
 }
-func (s *service) download(ctx context.Context, r *request, source *bot.MediaSource, file *os.File, temp string, limit int64) error {
+
+func (s *service) download(ctx context.Context, r *request, source *bot.MediaSource, file *os.File, temp string, limit int64, progressPrefix string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
@@ -691,32 +1236,43 @@ func (s *service) download(ctx context.Context, r *request, source *bot.MediaSou
 			if s.now().Sub(last) >= 5*time.Second {
 				last = s.now()
 				progress, stop := context.WithTimeout(ctx, 3*time.Second)
-				_ = r.edit(progress, fmt.Sprintf("⬇️ 下载中 · %.1f MiB", float64(size)/(1<<20)))
+				if source.Size > 0 {
+					pct := min(100.0, float64(size)*100/float64(source.Size))
+					_ = r.edit(progress, fmt.Sprintf("%s⬇️ 下载中 · %.1f / %.1f MiB (%.0f%%)", progressPrefix, float64(size)/(1<<20), float64(source.Size)/(1<<20), pct))
+				} else {
+					_ = r.edit(progress, fmt.Sprintf("%s⬇️ 下载中 · %.1f MiB", progressPrefix, float64(size)/(1<<20)))
+				}
 				stop()
 			}
 		}
 	}
 }
 
-// shutdown stops a running upload and waits until its downloader, file and HTTP
-// streams have all closed. It is idempotent and rejects subsequent commands.
+// shutdown stops the active upload, aborts all queued jobs, and waits until the
+// active uploader's downloader, file and HTTP streams have closed.
 func (s *service) shutdown() {
 	s.mu.Lock()
 	if s.closing {
-		done := s.activeDone
+		active := s.active
 		s.mu.Unlock()
-		if done != nil {
-			<-done
+		if active != nil {
+			<-active.done
 		}
 		return
 	}
 	s.closing = true
-	cancel, done := s.active, s.activeDone
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	active := s.active
+	queued := append([]*uploadJob(nil), s.queue...)
+	s.queue = nil
+	for _, job := range queued {
+		job.canceled = true
+		close(job.ready)
 	}
-	if done != nil {
-		<-done
+	s.mu.Unlock()
+	if active != nil {
+		if active.cancel != nil {
+			active.cancel()
+		}
+		<-active.done
 	}
 }

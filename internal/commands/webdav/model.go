@@ -15,30 +15,32 @@ import (
 
 // Config preserves the original plugin configuration format.
 type Config struct {
-	URL             string `json:"url"`
-	Username        string `json:"username"`
-	Password        string `json:"password"`
-	MaxFileMiB      int64  `json:"maxFileMiB"`
-	UploadMode      string `json:"uploadMode,omitempty"`
-	CloudDriveToken string `json:"cloudDriveToken,omitempty"`
-	CloudDriveRoot  string `json:"cloudDriveRoot,omitempty"`
+	URL              string `json:"url"`
+	Username         string `json:"username"`
+	Password         string `json:"password"`
+	MaxFileMiB       int64  `json:"maxFileMiB"`
+	UploadMode       string `json:"uploadMode,omitempty"`
+	CloudDriveToken  string `json:"cloudDriveToken,omitempty"`
+	CloudDriveRoot   string `json:"cloudDriveRoot,omitempty"`
+	CloudDriveVerify string `json:"cloudDriveVerify,omitempty"`
 }
 
 // Record preserves every original uploads SQLite column, including imported IDs.
 type Record struct {
 	// Empty Kind is a media upload, including records from older versions.
-	Kind       string `json:"kind,omitempty"`
-	ID         int64  `json:"id"`
-	Date       string `json:"date"`
-	ChatID     string `json:"chat_id"`
-	ChatName   string `json:"chat_name"`
-	MessageID  int    `json:"message_id"`
-	Filename   string `json:"filename"`
-	RemotePath string `json:"remote_path"`
-	Bytes      int64  `json:"bytes"`
-	SHA256     string `json:"sha256"`
-	CreatedAt  string `json:"created_at"`
-	Target     string `json:"target"`
+	Kind       string  `json:"kind,omitempty"`
+	ID         int64   `json:"id"`
+	Date       string  `json:"date"`
+	ChatID     string  `json:"chat_id"`
+	ChatName   string  `json:"chat_name"`
+	MessageID  int     `json:"message_id"`
+	Filename   string  `json:"filename"`
+	RemotePath string  `json:"remote_path"`
+	Bytes      int64   `json:"bytes"`
+	SHA256     string  `json:"sha256"`
+	CreatedAt  string  `json:"created_at"`
+	Target     string  `json:"target"`
+	LinkedIDs  []int64 `json:"linked_ids,omitempty"`
 }
 
 // DirectoryRename persists an unfinished remote MOVE until paths are committed.
@@ -70,6 +72,9 @@ func validateConfig(c Config) (Config, error) {
 	}
 	if c.UploadMode != "" && c.UploadMode != "webdav" && c.UploadMode != "clouddrive" {
 		return c, errors.New("上传模式需为 webdav 或 clouddrive")
+	}
+	if c.CloudDriveVerify != "" && c.CloudDriveVerify != "chunked" && c.CloudDriveVerify != "off" && c.CloudDriveVerify != "on" {
+		return c, errors.New("CloudDrive 校验策略需为 chunked、off 或 on")
 	}
 	if strings.IndexFunc(c.CloudDriveToken, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return c, errors.New("CloudDrive API Token 不能包含空白或控制字符")

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,64 @@ type response struct {
 	status int
 	header http.Header
 	body   []byte
+}
+
+var retryBackoffs = []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+
+func shouldRetryStatus(status int) bool {
+	switch status {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func retryableMethod(method string) bool {
+	switch method {
+	case "PROPFIND", "HEAD", "OPTIONS", "MKCOL":
+		return true
+	default:
+		return false
+	}
+}
+
+func sleepBackoff(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type progressReader struct {
+	r          io.Reader
+	total      int64
+	sent       int64
+	started    time.Time
+	last       time.Time
+	onProgress func(sent, total int64, rate float64)
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.sent += int64(n)
+		now := time.Now()
+		if p.onProgress != nil && now.Sub(p.last) >= 5*time.Second {
+			p.last = now
+			elapsed := now.Sub(p.started).Seconds()
+			var rate float64
+			if elapsed > 0 {
+				rate = float64(p.sent) / elapsed
+			}
+			p.onProgress(p.sent, p.total, rate)
+		}
+	}
+	return n, err
 }
 
 func (d *davClient) url(relative string) string {
@@ -57,7 +116,37 @@ func (d *davClient) request(ctx context.Context, method, relative string, header
 	return d.requestReader(ctx, method, relative, headers, reader, bytes)
 }
 
-func (d *davClient) requestReader(ctx context.Context, method, relative string, headers map[string]string, reader io.Reader, bytes int64) (response, error) {
+func (d *davClient) requestReader(ctx context.Context, method, relative string, headers map[string]string, reader io.Reader, size int64) (response, error) {
+	maxAttempts := 1
+	if reader == nil && retryableMethod(method) {
+		maxAttempts = 3
+	}
+	var lastRes response
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			if err := sleepBackoff(ctx, retryBackoffs[min(attempt-1, len(retryBackoffs)-1)]); err != nil {
+				return response{}, err
+			}
+		}
+		res, err := d.doRequest(ctx, method, relative, headers, reader, size)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil || attempt+1 >= maxAttempts {
+				return response{}, err
+			}
+			continue
+		}
+		lastRes = res
+		if shouldRetryStatus(res.status) && attempt+1 < maxAttempts {
+			continue
+		}
+		return res, nil
+	}
+	return lastRes, lastErr
+}
+
+func (d *davClient) doRequest(ctx context.Context, method, relative string, headers map[string]string, reader io.Reader, size int64) (response, error) {
 	deadline := 2 * time.Minute
 	// Both write methods stream from disk within the enclosing upload deadline.
 	if method == "PUT" || method == "PATCH" {
@@ -75,7 +164,7 @@ func (d *davClient) requestReader(ctx context.Context, method, relative string, 
 		req.Header.Set(k, v)
 	}
 	if reader != nil {
-		req.ContentLength = bytes
+		req.ContentLength = size
 	}
 	client := *d.http
 	client.Timeout = deadline
@@ -97,6 +186,20 @@ func (d *davClient) requestReader(ctx context.Context, method, relative string, 
 	}
 	return response{res.StatusCode, res.Header, body}, nil
 }
+
+func (d *davClient) cleanupPartial(ctx context.Context, temporary string) bool {
+	if !strings.Contains(path.Base(temporary), ".partial-") {
+		return false
+	}
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	res, err := d.doRequest(cleanCtx, "DELETE", temporary, nil, nil, 0)
+	if err != nil {
+		return false
+	}
+	return res.status == http.StatusOK || res.status == http.StatusNoContent || res.status == http.StatusNotFound
+}
+
 func hasCollection(raw []byte) bool {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	for {
@@ -122,8 +225,8 @@ func (d *davClient) directory(ctx context.Context, relative string) error {
 	// Missing or unconfirmed leaves still use the normal creation checks.
 	parts := strings.Split(relative, "/")
 	for i := 1; i <= len(parts); i++ {
-		path := strings.Join(parts[:i], "/") + "/"
-		res, err := d.request(ctx, "MKCOL", path, nil, "", 0)
+		dirPath := strings.Join(parts[:i], "/") + "/"
+		res, err := d.request(ctx, "MKCOL", dirPath, nil, "", 0)
 		if err != nil {
 			return err
 		}
@@ -131,7 +234,7 @@ func (d *davClient) directory(ctx context.Context, relative string) error {
 			continue
 		}
 		if res.status == 405 {
-			check, err := d.request(ctx, "PROPFIND", path, map[string]string{"Depth": "0"}, "", 0)
+			check, err := d.request(ctx, "PROPFIND", dirPath, map[string]string{"Depth": "0"}, "", 0)
 			if err != nil {
 				return err
 			}
@@ -143,19 +246,38 @@ func (d *davClient) directory(ctx context.Context, relative string) error {
 	}
 	return nil
 }
-func (d *davClient) upload(ctx context.Context, file, destination string, bytes int64) error {
-	temporary := destination + ".partial-" + uuid.NewString()
-	put, err := d.request(ctx, "PUT", temporary, map[string]string{"Content-Type": "application/octet-stream", "If-None-Match": "*"}, file, bytes)
+func (d *davClient) upload(ctx context.Context, file, destination string, size int64, progress func(done, total int64, rate float64)) error {
+	source, err := os.Open(file)
 	if err != nil {
+		return errors.New("无法读取本地临时文件")
+	}
+	defer source.Close()
+	var reader io.Reader = source
+	if progress != nil {
+		now := time.Now()
+		reader = &progressReader{r: source, total: size, started: now, last: now, onProgress: progress}
+	}
+	temporary := destination + ".partial-" + uuid.NewString()
+	put, err := d.requestReader(ctx, "PUT", temporary, map[string]string{"Content-Type": "application/octet-stream", "If-None-Match": "*"}, reader, size)
+	if err != nil {
+		d.cleanupPartial(ctx, temporary)
 		return err
 	}
 	if put.status == http.StatusRequestEntityTooLarge {
-		return fmt.Errorf("WebDAV 服务端或中间代理拒绝了上传大小（HTTP 413，%.1f MiB）。请检查上传限制；CloudDrive 可配置 HTTP 分片模式，.dav config limit 0 无法解除服务端限制。远端可能留有 .partial- 文件", float64(bytes)/(1<<20))
+		note := "远端可能留有 .partial- 文件"
+		if d.cleanupPartial(ctx, temporary) {
+			note = "临时文件已清理"
+		}
+		return fmt.Errorf("WebDAV 服务端或中间代理拒绝了上传大小（HTTP 413，%.1f MiB）。请检查上传限制；CloudDrive 可配置 HTTP 分片模式，.dav config limit 0 无法解除服务端限制。%s", float64(size)/(1<<20), note)
 	}
 	if put.status != 200 && put.status != 201 && put.status != 204 {
-		return fmt.Errorf("上传失败：HTTP %d（未完成文件以 .partial- 标识）", put.status)
+		note := "未完成文件以 .partial- 标识"
+		if d.cleanupPartial(ctx, temporary) {
+			note = "临时文件已清理"
+		}
+		return fmt.Errorf("上传失败：HTTP %d（%s）", put.status, note)
 	}
-	return d.finish(ctx, temporary, destination, bytes)
+	return d.finish(ctx, temporary, destination, size)
 }
 
 func (d *davClient) uploadBytes(ctx context.Context, data []byte, destination string) error {
@@ -163,41 +285,58 @@ func (d *davClient) uploadBytes(ctx context.Context, data []byte, destination st
 	temporary := destination + ".partial-" + uuid.NewString()
 	put, err := d.requestReader(ctx, "PUT", temporary, map[string]string{"Content-Type": "application/octet-stream", "If-None-Match": "*"}, bytes.NewReader(data), size)
 	if err != nil {
+		d.cleanupPartial(ctx, temporary)
 		return err
 	}
 	if put.status == http.StatusRequestEntityTooLarge {
-		return fmt.Errorf("WebDAV 服务端或中间代理拒绝了上传大小（HTTP 413，%.1f MiB）。请检查上传限制；CloudDrive 可配置 HTTP 分片模式，.dav config limit 0 无法解除服务端限制。远端可能留有 .partial- 文件", float64(size)/(1<<20))
+		note := "远端可能留有 .partial- 文件"
+		if d.cleanupPartial(ctx, temporary) {
+			note = "临时文件已清理"
+		}
+		return fmt.Errorf("WebDAV 服务端或中间代理拒绝了上传大小（HTTP 413，%.1f MiB）。请检查上传限制；CloudDrive 可配置 HTTP 分片模式，.dav config limit 0 无法解除服务端限制。%s", float64(size)/(1<<20), note)
 	}
 	if put.status != 200 && put.status != 201 && put.status != 204 {
-		return fmt.Errorf("上传失败：HTTP %d（未完成文件以 .partial- 标识）", put.status)
+		note := "未完成文件以 .partial- 标识"
+		if d.cleanupPartial(ctx, temporary) {
+			note = "临时文件已清理"
+		}
+		return fmt.Errorf("上传失败：HTTP %d（%s）", put.status, note)
 	}
 	return d.finish(ctx, temporary, destination, size)
 }
 
-func (d *davClient) verify(ctx context.Context, path string, bytes int64) error {
-	head, err := d.request(ctx, "HEAD", path, nil, "", 0)
+func (d *davClient) verify(ctx context.Context, targetPath string, size int64) error {
+	head, err := d.request(ctx, "HEAD", targetPath, nil, "", 0)
 	if err != nil {
 		return err
 	}
 	n, e := strconv.ParseInt(head.header.Get("Content-Length"), 10, 64)
-	if head.status != 200 || e != nil || n != bytes {
-		return errors.New("远端文件大小核验失败，不写成功记录；远端文件已保留")
+	if head.status != 200 || e != nil || n != size {
+		return errors.New("远端文件大小核验失败，不写成功记录")
 	}
 	return nil
 }
 
-func (d *davClient) finish(ctx context.Context, temporary, destination string, bytes int64) error {
-	if err := d.verify(ctx, temporary, bytes); err != nil {
-		return err
+func (d *davClient) finish(ctx context.Context, temporary, destination string, size int64) error {
+	if err := d.verify(ctx, temporary, size); err != nil {
+		if d.cleanupPartial(ctx, temporary) {
+			return errors.New("远端文件大小核验失败，不写成功记录；临时文件已清理")
+		}
+		return errors.New("远端文件大小核验失败，不写成功记录；远端文件已保留")
 	}
 	moved, err := d.request(ctx, "MOVE", temporary, map[string]string{"Destination": d.url(destination), "Overwrite": "F"}, "", 0)
 	if err != nil {
+		// Ambiguous network error: MOVE may have succeeded remotely, do NOT delete.
 		return err
 	}
 	if moved.status != 201 && moved.status != 204 {
-		return fmt.Errorf("完成归档失败：HTTP %d；不覆盖已有文件，临时上传已保留", moved.status)
+		note := "临时上传已保留"
+		if d.cleanupPartial(ctx, temporary) {
+			note = "临时文件已清理"
+		}
+		return fmt.Errorf("完成归档失败：HTTP %d；不覆盖已有文件，%s", moved.status, note)
 	}
-	return d.verify(ctx, destination, bytes)
+	return d.verify(ctx, destination, size)
 }
 
 func (d *davClient) contentMatches(ctx context.Context, relative string, size int64, digest []byte) (bool, error) {
@@ -228,7 +367,7 @@ func (d *davClient) contentMatches(ctx context.Context, relative string, size in
 		return false, nil
 	}
 	hash := sha256.New()
-	n, err := io.CopyBuffer(hash, io.LimitReader(res.Body, size+1), make([]byte, 64<<10))
+	n, err := io.CopyBuffer(hash, io.LimitReader(res.Body, size+1), make([]byte, 256<<10))
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()

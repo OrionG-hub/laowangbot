@@ -65,6 +65,8 @@ func (s *service) resumeDirectoryRename(ctx context.Context, d *davClient, key s
 			return errors.New("会话目录重命名未确认；请重试 .dav，不会继续上传")
 		}
 	}
+	s.invalidateDirectoryPrefix(pending.Target, pending.From)
+	s.invalidateDirectoryPrefix(pending.Target, pending.To)
 	if err := s.records.Update(func(db *Records) error {
 		if db.Chats == nil {
 			db.Chats = map[string]string{}
