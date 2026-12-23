@@ -64,8 +64,9 @@ type progressReader struct {
 	r          io.Reader
 	total      int64
 	sent       int64
-	started    time.Time
+	lastSent   int64
 	last       time.Time
+	interval   time.Duration
 	onProgress func(sent, total int64, rate float64)
 }
 
@@ -73,14 +74,19 @@ func (p *progressReader) Read(buf []byte) (int, error) {
 	n, err := p.r.Read(buf)
 	if n > 0 {
 		p.sent += int64(n)
+		interval := p.interval
+		if interval <= 0 {
+			interval = progressInterval
+		}
 		now := time.Now()
-		if p.onProgress != nil && now.Sub(p.last) >= 5*time.Second {
-			p.last = now
-			elapsed := now.Sub(p.started).Seconds()
+		if p.onProgress != nil && now.Sub(p.last) >= interval {
+			dt := now.Sub(p.last).Seconds()
 			var rate float64
-			if elapsed > 0 {
-				rate = float64(p.sent) / elapsed
+			if dt > 0 {
+				rate = float64(p.sent-p.lastSent) / dt
 			}
+			p.last = now
+			p.lastSent = p.sent
 			p.onProgress(p.sent, p.total, rate)
 		}
 	}
@@ -255,7 +261,7 @@ func (d *davClient) upload(ctx context.Context, file, destination string, size i
 	var reader io.Reader = source
 	if progress != nil {
 		now := time.Now()
-		reader = &progressReader{r: source, total: size, started: now, last: now, onProgress: progress}
+		reader = &progressReader{r: source, total: size, last: now, interval: progressInterval, onProgress: progress}
 	}
 	temporary := destination + ".partial-" + uuid.NewString()
 	put, err := d.requestReader(ctx, "PUT", temporary, map[string]string{"Content-Type": "application/octet-stream", "If-None-Match": "*"}, reader, size)

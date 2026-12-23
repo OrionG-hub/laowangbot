@@ -28,14 +28,15 @@ func Register(a *app.App) {
 	a.OnClose(s.shutdown)
 	a.Registry.Register(&command.Command{Name: "dav", Description: "WebDAV 文件归档", Usage: "[list|next|prev|page|info|test|config|cancel|help]", Help: help, Timeout: -1, Handle: func(ctx context.Context, inv *command.Invocation) error {
 		r := &request{
-			args:     inv.Args,
-			chatID:   inv.Message.ChatID,
-			prefix:   inv.Prefix,
-			owner:    inv.Trigger == nil && (inv.Message.Out || inv.Message.SenderID() == inv.Client.SelfID()),
-			saved:    inv.Message.Saved,
-			edit:     inv.Edit,
-			reply:    func(ctx context.Context) (*bot.Message, error) { return inv.Client.GetReply(ctx, inv.Message) },
-			download: inv.Client.DownloadTo,
+			args:             inv.Args,
+			chatID:           inv.Message.ChatID,
+			prefix:           inv.Prefix,
+			owner:            inv.Trigger == nil && (inv.Message.Out || inv.Message.SenderID() == inv.Client.SelfID()),
+			saved:            inv.Message.Saved,
+			edit:             inv.Edit,
+			reply:            func(ctx context.Context) (*bot.Message, error) { return inv.Client.GetReply(ctx, inv.Message) },
+			download:         inv.Client.DownloadTo,
+			downloadProgress: inv.Client.DownloadToProgress,
 			album: func(ctx context.Context, message *bot.Message) ([]*bot.Message, error) {
 				grouped, ok := message.Raw.GetGroupedID()
 				if !ok || grouped == 0 {

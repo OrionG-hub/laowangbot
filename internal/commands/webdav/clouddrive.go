@@ -43,7 +43,7 @@ func (c cloudDriveClient) shouldVerify(size int64, verifyMode string) bool {
 	}
 }
 
-func (c cloudDriveClient) upload(ctx context.Context, file, destination string, size int64, digest []byte, verifyMode string, progress func(int64, int64)) (bool, error) {
+func (c cloudDriveClient) upload(ctx context.Context, file, destination string, size int64, digest []byte, verifyMode string, progress func(int64, int64, float64)) (bool, error) {
 	multiChunk := size > cloudDriveChunkSize
 	if multiChunk {
 		if err := c.test(ctx); err != nil {
@@ -83,10 +83,11 @@ func (c cloudDriveClient) upload(ctx context.Context, file, destination string, 
 				}
 			}
 			var reader io.Reader = io.NewSectionReader(source, offset, length)
-			if method == "PUT" && !multiChunk && progress != nil {
+			if progress != nil {
 				now := time.Now()
-				reader = &progressReader{r: reader, total: size, started: now, last: now, onProgress: func(sent, total int64, _ float64) {
-					progress(sent, total)
+				base := offset
+				reader = &progressReader{r: reader, total: length, last: now, interval: progressInterval, onProgress: func(sent, _ int64, rate float64) {
+					progress(base+sent, size, rate)
 				}}
 			}
 			res, reqErr = c.dav.requestReader(ctx, method, temporary, headers, reader, length)
@@ -112,7 +113,7 @@ func (c cloudDriveClient) upload(ctx context.Context, file, destination string, 
 		}
 		offset += length
 		if progress != nil && (multiChunk || verifyContent) {
-			progress(offset, size)
+			progress(offset, size, 0)
 		}
 	}
 	if verifyContent {

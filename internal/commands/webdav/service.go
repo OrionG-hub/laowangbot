@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OrionG-hub/laowangbot/internal/bot"
@@ -60,17 +61,18 @@ type service struct {
 }
 
 type request struct {
-	args           []string
-	value          string
-	chatID, prefix string
-	owner, saved   bool
-	edit           func(context.Context, string) error
-	hide           func(context.Context) error
-	notice         func(context.Context)
-	reply          func(context.Context) (*bot.Message, error)
-	album          func(context.Context, *bot.Message) ([]*bot.Message, error)
-	name           func(*bot.Message) string
-	download       func(context.Context, *bot.MediaSource, *os.File) error
+	args             []string
+	value            string
+	chatID, prefix   string
+	owner, saved     bool
+	edit             func(context.Context, string) error
+	hide             func(context.Context) error
+	notice           func(context.Context)
+	reply            func(context.Context) (*bot.Message, error)
+	album            func(context.Context, *bot.Message) ([]*bot.Message, error)
+	name             func(*bot.Message) string
+	download         func(context.Context, *bot.MediaSource, *os.File) error
+	downloadProgress func(context.Context, *bot.MediaSource, *os.File, *atomic.Int64) error
 }
 
 type uploadBatch struct {
@@ -96,6 +98,7 @@ type artifactSpec struct {
 	filename       string
 	progressPrefix string
 	linkedIDs      []int64
+	silentProgress bool
 }
 
 type artifactResult struct {
@@ -882,12 +885,13 @@ func (s *service) upload(ctx context.Context, r *request) error {
 		}
 		sidecarName := archived[0].File + ".json"
 		jsonRes, err := s.uploadArtifact(ctx, r, c, &d, batch, artifactSpec{
-			message:   anchorMsg,
-			payload:   payload,
-			date:      date,
-			directory: directory,
-			filename:  sidecarName,
-			linkedIDs: mediaIDs,
+			message:        anchorMsg,
+			payload:        payload,
+			date:           date,
+			directory:      directory,
+			filename:       sidecarName,
+			linkedIDs:      mediaIDs,
+			silentProgress: true,
 		})
 		if err != nil {
 			return fmt.Errorf("媒体已有成功记录，消息 JSON 归档失败：%w；回复同一消息重试 .dav 可补传 JSON", err)
@@ -954,6 +958,7 @@ func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, d *d
 	}
 	basename := safeName(spec.filename, 120)
 
+	reporter := newProgressReporter(r.edit, s.now)
 	var (
 		local  string
 		size   int64
@@ -986,10 +991,8 @@ func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, d *d
 			return artifactResult{}, errors.New("无法创建临时媒体文件")
 		}
 		defer file.Close()
-		if err := r.edit(ctx, spec.progressPrefix+"⬇️ 正在从 Telegram 下载\n"+command.Code(basename)); err != nil {
-			return artifactResult{}, err
-		}
-		if err := s.download(ctx, r, source, file, temp, limit, spec.progressPrefix); err != nil {
+		reporter.report(ctx, formatTransfer(spec.progressPrefix, "⬇️", "下载中", basename, 0, source.Size, 0, ""), true)
+		if err := s.download(ctx, r, source, file, temp, limit, spec.progressPrefix, basename, reporter); err != nil {
 			return artifactResult{}, err
 		}
 		stat, err := file.Stat()
@@ -997,7 +1000,7 @@ func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, d *d
 			return artifactResult{}, errors.New("无法读取下载文件大小")
 		}
 		size = stat.Size()
-		if size == 0 || (limit > 0 && size > limit) || (source.Size > 0 && size != source.Size) {
+		if size == 0 || (limit > 0 && size > limit) || (!source.Photo && source.Size > 0 && size != source.Size) {
 			return artifactResult{}, errors.New("Telegram 下载文件大小校验失败")
 		}
 		if err := s.checkSpace(temp, 0); err != nil {
@@ -1005,6 +1008,9 @@ func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, d *d
 		}
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
 			return artifactResult{}, errors.New("无法读取下载文件")
+		}
+		if size > 1<<20 {
+			reporter.report(ctx, formatTransfer(spec.progressPrefix, "⬇️", "下载完成", basename, size, size, 0, " · 校验中"), true)
 		}
 		hash := sha256.New()
 		buffer := make([]byte, 256<<10)
@@ -1029,8 +1035,15 @@ func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, d *d
 		digest = hash.Sum(nil)
 	}
 
-	if err := r.edit(ctx, spec.progressPrefix+"⬆️ 正在创建目录并上传 WebDAV…"); err != nil {
-		return artifactResult{}, err
+	if !spec.silentProgress {
+		if kind == "text" {
+			if err := r.edit(ctx, spec.progressPrefix+"⬆️ 正在创建目录并上传 WebDAV…"); err != nil {
+				return artifactResult{}, err
+			}
+		} else {
+			reporter.resetRate(0)
+			reporter.report(ctx, formatTransfer(spec.progressPrefix, "⬆️", "上传中", basename, 0, size, 0, ""), true)
+		}
 	}
 	if err := s.ensureDirectory(ctx, d, batch.target, spec.directory); err != nil {
 		return artifactResult{}, err
@@ -1056,28 +1069,26 @@ func (s *service) uploadArtifact(ctx context.Context, r *request, c Config, d *d
 	} else if inMemory {
 		err = d.uploadBytes(ctx, spec.payload, destination)
 	} else if c.UploadMode == "clouddrive" {
-		verifiedSHA, err = (cloudDriveClient{d}).upload(ctx, local, destination, size, digest, c.CloudDriveVerify, func(done, total int64) {
-			update, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-			parts := (total + cloudDriveChunkSize - 1) / cloudDriveChunkSize
-			part := min(parts, (done+cloudDriveChunkSize-1)/cloudDriveChunkSize)
-			var phase string
-			if parts <= 1 {
-				pct := float64(done) * 100 / float64(max(1, total))
-				phase = fmt.Sprintf("%s⬆️ 上传中 · %.1f / %.1f MiB (%.0f%%)", spec.progressPrefix, float64(done)/(1<<20), float64(total)/(1<<20), pct)
-			} else if done == total {
-				phase = fmt.Sprintf("%s⬆️ 分片写入完成（%d/%d），正在核验归档…", spec.progressPrefix, parts, parts)
-			} else {
-				phase = fmt.Sprintf("%s⬆️ CloudDrive 分片：%d/%d · 每片最大80 MB\n已确认 %.1f / %.1f MiB", spec.progressPrefix, part, parts, float64(done)/(1<<20), float64(total)/(1<<20))
+		verifiedSHA, err = (cloudDriveClient{d}).upload(ctx, local, destination, size, digest, c.CloudDriveVerify, func(done, total int64, rate float64) {
+			if spec.silentProgress {
+				return
 			}
-			_ = r.edit(update, phase)
+			parts := (total + cloudDriveChunkSize - 1) / cloudDriveChunkSize
+			part := min(parts, max(1, (done+cloudDriveChunkSize-1)/cloudDriveChunkSize))
+			if parts <= 1 {
+				reporter.report(ctx, formatTransfer(spec.progressPrefix, "⬆️", "上传中", basename, done, total, rate, ""), false)
+			} else if done >= total {
+				reporter.report(ctx, formatTransfer(spec.progressPrefix, "⬆️", "上传完成", basename, total, total, 0, fmt.Sprintf(" · 核验中（%d/%d）", parts, parts)), true)
+			} else {
+				reporter.report(ctx, formatTransfer(spec.progressPrefix, "⬆️", "上传中", basename, done, total, rate, fmt.Sprintf(" · 分片 %d/%d", part, parts)), false)
+			}
 		})
 	} else {
 		err = d.upload(ctx, local, destination, size, func(done, total int64, rate float64) {
-			update, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-			pct := float64(done) * 100 / float64(max(1, total))
-			_ = r.edit(update, fmt.Sprintf("%s⬆️ 上传中 · %.1f / %.1f MiB (%.0f%%) · %.2f MiB/s", spec.progressPrefix, float64(done)/(1<<20), float64(total)/(1<<20), pct, rate/(1<<20)))
+			if spec.silentProgress {
+				return
+			}
+			reporter.report(ctx, formatTransfer(spec.progressPrefix, "⬆️", "上传中", basename, done, total, rate, ""), false)
 		})
 	}
 	if err != nil {
@@ -1189,27 +1200,38 @@ func (s *service) checkSpace(path string, remaining int64) error {
 	return nil
 }
 
-func (s *service) download(ctx context.Context, r *request, source *bot.MediaSource, file *os.File, temp string, limit int64, progressPrefix string) error {
+func (s *service) download(ctx context.Context, r *request, source *bot.MediaSource, file *os.File, temp string, limit int64, progressPrefix, filename string, reporter *progressReporter) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var written atomic.Int64
 	done := make(chan error, 1)
-	go func() { done <- r.download(ctx, source, file) }()
+	go func() {
+		if r.downloadProgress != nil {
+			done <- r.downloadProgress(ctx, source, file, &written)
+		} else {
+			done <- r.download(ctx, source, file)
+		}
+	}()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	last := s.now()
 	check := func() (int64, error) {
 		stat, err := file.Stat()
 		if err != nil {
 			return 0, errors.New("无法检查下载大小")
 		}
-		size := stat.Size()
-		if limit > 0 && size > limit {
-			return size, errors.New("文件超过配置上限")
+		statSize := stat.Size()
+		actual := written.Load()
+		if r.downloadProgress == nil {
+			actual = statSize
 		}
-		if err := s.checkSpace(temp, max(0, source.Size-size)); err != nil {
-			return size, err
+		checked := max(statSize, actual)
+		if limit > 0 && checked > limit {
+			return actual, errors.New("文件超过配置上限")
 		}
-		return size, nil
+		if err := s.checkSpace(temp, max(0, source.Size-actual)); err != nil {
+			return actual, err
+		}
+		return actual, nil
 	}
 	for {
 		select {
@@ -1227,22 +1249,15 @@ func (s *service) download(ctx context.Context, r *request, source *bot.MediaSou
 			<-done
 			return ctx.Err()
 		case <-ticker.C:
-			size, err := check()
+			bytesDone, err := check()
 			if err != nil {
 				cancel()
 				<-done
 				return err
 			}
-			if s.now().Sub(last) >= 5*time.Second {
-				last = s.now()
-				progress, stop := context.WithTimeout(ctx, 3*time.Second)
-				if source.Size > 0 {
-					pct := min(100.0, float64(size)*100/float64(source.Size))
-					_ = r.edit(progress, fmt.Sprintf("%s⬇️ 下载中 · %.1f / %.1f MiB (%.0f%%)", progressPrefix, float64(size)/(1<<20), float64(source.Size)/(1<<20), pct))
-				} else {
-					_ = r.edit(progress, fmt.Sprintf("%s⬇️ 下载中 · %.1f MiB", progressPrefix, float64(size)/(1<<20)))
-				}
-				stop()
+			if reporter != nil {
+				rate := reporter.rate(s.now(), bytesDone)
+				reporter.report(ctx, formatTransfer(progressPrefix, "⬇️", "下载中", filename, bytesDone, source.Size, rate, ""), false)
 			}
 		}
 	}

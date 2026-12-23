@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/gotd/td/telegram/downloader"
@@ -347,20 +348,33 @@ func (c *Client) DownloadMedia(ctx context.Context, message *tg.Message, limit i
 
 // largestPhotoSize 从照片提供的普通尺寸里挑出最大的一个。
 func largestPhotoSize(sizes []tg.PhotoSizeClass) string {
+	size, _ := largestPhotoInfo(sizes)
+	return size
+}
+
+// largestPhotoInfo 同时返回最大普通照片尺寸的 Type 与字节大小（渐进式图片取末尾尺寸）。
+func largestPhotoInfo(sizes []tg.PhotoSizeClass) (string, int64) {
 	best, bestArea := "", 0
+	var bestBytes int64
 	for _, entry := range sizes {
 		switch size := entry.(type) {
 		case *tg.PhotoSize:
 			if area := size.W * size.H; area > bestArea {
 				best, bestArea = size.Type, area
+				bestBytes = int64(size.Size)
 			}
 		case *tg.PhotoSizeProgressive:
 			if area := size.W * size.H; area > bestArea {
 				best, bestArea = size.Type, area
+				if n := len(size.Sizes); n > 0 {
+					bestBytes = int64(size.Sizes[n-1])
+				} else {
+					bestBytes = 0
+				}
 			}
 		}
 	}
-	return best
+	return best, bestBytes
 }
 
 // DocumentOf 返回消息里文档对应的 InputDocument，贴纸相关的 RPC
@@ -408,13 +422,13 @@ func SourceOf(message *tg.Message) (*MediaSource, bool) {
 		if !ok {
 			return nil, false
 		}
-		size := largestPhotoSize(photo.Sizes)
+		size, byteSize := largestPhotoInfo(photo.Sizes)
 		if size == "" {
 			return nil, false
 		}
 		return &MediaSource{
 			Location: &tg.InputPhotoFileLocation{ID: photo.ID, AccessHash: photo.AccessHash, FileReference: photo.FileReference, ThumbSize: size},
-			DCID:     photo.DCID, Photo: true, MimeType: "image/jpeg",
+			DCID:     photo.DCID, Size: byteSize, Photo: true, MimeType: "image/jpeg",
 		}, true
 	case *tg.MessageMediaDocument:
 		document, ok := value.Document.(*tg.Document)
@@ -435,13 +449,43 @@ func SourceOf(message *tg.Message) (*MediaSource, bool) {
 	return nil, false
 }
 
+type countingWriterAt struct {
+	w       io.WriterAt
+	written *atomic.Int64
+}
+
+func (w *countingWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	n, err := w.w.WriteAt(p, off)
+	if n > 0 && w.written != nil {
+		w.written.Add(int64(n))
+	}
+	return n, err
+}
+
 // DownloadTo 把文件直接流式写到磁盘。
 //
 // DownloadFile 会把整个文件放在内存里，对头像合适，对 2 GB 的视频就不行。
 // 这里边下边写，每次四个分片，遇到 FILE_MIGRATE 也照样转过去。
 func (c *Client) DownloadTo(ctx context.Context, source *MediaSource, file *os.File) error {
+	return c.DownloadToProgress(ctx, source, file, nil)
+}
+
+// DownloadToProgress 与 DownloadTo 相同，但通过 written 原子累计真实写入字节数，
+// 避免并发分片 WriteAt 下 file.Stat().Size() 只反映最高偏移导致进度跳变。
+func (c *Client) DownloadToProgress(ctx context.Context, source *MediaSource, file *os.File, written *atomic.Int64) error {
+	var targetWriter io.WriterAt = file
+	if written != nil {
+		written.Store(0)
+		targetWriter = &countingWriterAt{w: file, written: written}
+	}
+	reset := func() error {
+		if written != nil {
+			written.Store(0)
+		}
+		return file.Truncate(0)
+	}
 	if hot := c.cachedMediaDC(source.DCID); hot != nil {
-		err := parallel(ctx, hot, source.Location, file)
+		err := parallelAt(ctx, hot, source.Location, targetWriter)
 		if err == nil {
 			return nil
 		}
@@ -450,11 +494,11 @@ func (c *Client) DownloadTo(ctx context.Context, source *MediaSource, file *os.F
 		} else if _, isMigrate := tgerr.AsType(err, "FILE_MIGRATE"); !isMigrate {
 			return err
 		}
-		if err := file.Truncate(0); err != nil {
+		if err := reset(); err != nil {
 			return err
 		}
 	}
-	err := parallel(ctx, c.api, source.Location, file)
+	err := parallelAt(ctx, c.api, source.Location, targetWriter)
 	if err == nil {
 		return nil
 	}
@@ -475,17 +519,17 @@ func (c *Client) DownloadTo(ctx context.Context, source *MediaSource, file *os.F
 	}
 	// migrate 错误会在任何分片到达之前出现，但文件还是先清空：
 	// 重试绝不能写在半截文件上面。
-	if err := file.Truncate(0); err != nil {
+	if err := reset(); err != nil {
 		return err
 	}
-	err = parallel(ctx, api, source.Location, file)
+	err = parallelAt(ctx, api, source.Location, targetWriter)
 	if err != nil && shouldEvictMediaDC(err) {
 		c.evictMediaDC(target, api)
 	}
 	return err
 }
 
-func parallel(ctx context.Context, api *tg.Client, location tg.InputFileLocationClass, file *os.File) error {
-	_, err := downloader.NewDownloader().Download(api, location).WithThreads(4).Parallel(ctx, file)
+func parallelAt(ctx context.Context, api *tg.Client, location tg.InputFileLocationClass, writer io.WriterAt) error {
+	_, err := downloader.NewDownloader().Download(api, location).WithThreads(4).Parallel(ctx, writer)
 	return err
 }
