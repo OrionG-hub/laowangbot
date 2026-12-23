@@ -35,6 +35,7 @@ type aiBinaryPart struct {
 	Name     string
 	MimeType string
 	Data     []byte
+	Meta     string
 }
 
 type attachmentSet struct {
@@ -56,6 +57,27 @@ func docFileName(doc *tg.Document) string {
 	for _, attr := range doc.Attributes {
 		if f, ok := attr.(*tg.DocumentAttributeFilename); ok && f.FileName != "" {
 			return f.FileName
+		}
+	}
+	return ""
+}
+
+func audioDocMeta(doc *tg.Document) string {
+	for _, attr := range doc.Attributes {
+		if a, ok := attr.(*tg.DocumentAttributeAudio); ok {
+			title := strings.TrimSpace(a.Title)
+			perf := strings.TrimSpace(a.Performer)
+			if title == "" && perf == "" {
+				continue
+			}
+			var parts []string
+			if title != "" {
+				parts = append(parts, title)
+			}
+			if perf != "" {
+				parts = append(parts, perf)
+			}
+			return "音频信息：" + strings.Join(parts, " - ")
 		}
 	}
 	return ""
@@ -179,7 +201,7 @@ func collectAttachments(ctx context.Context, client *bot.Client, messages ...*bo
 			if name == "" {
 				name = "voice.ogg"
 			}
-			out.audios = append(out.audios, aiBinaryPart{Name: name, MimeType: audioMime, Data: file.Data})
+			out.audios = append(out.audios, aiBinaryPart{Name: name, MimeType: audioMime, Data: file.Data, Meta: audioDocMeta(doc)})
 			continue
 		}
 
@@ -270,19 +292,55 @@ func transcribeAudio(ctx context.Context, cfg aiConfig, sel aiSelection, audio a
 			}
 		}
 	}
-	// 退而求其次：借用配置中任意一个 gemini 服务商进行原生语音转写
-	for _, tag := range cfg.sortedTags() {
-		other := cfg.Configs[tag]
-		if resolveProviderType(other) != "gemini" {
-			continue
+	// 退而求其次：优先用当前节点（若是 Gemini / local-cliproxy）或其他 Gemini 节点进行原生语音转写
+	tryGeminiTranscribe := func(tag string) (string, bool) {
+		other, exists := cfg.Configs[tag]
+		if !exists {
+			return "", false
+		}
+		kind := resolveProviderType(other)
+		if kind != "gemini" && !(kind == "local-cliproxy" && (other.Models["chat"] == "" || strings.Contains(strings.ToLower(other.Models["chat"]), "gemini"))) {
+			return "", false
+		}
+		localCfg := cfg
+		if kind == "local-cliproxy" {
+			parsed, perr := url.Parse(other.URL)
+			if perr != nil {
+				return "", false
+			}
+			if !strings.HasPrefix(parsed.Path, "/v1beta") {
+				parsed.Path = "/v1beta"
+			}
+			parsed.RawQuery, parsed.Fragment = "", ""
+			other.URL, other.Type = parsed.String(), "gemini"
+			configs := make(map[string]aiProvider, len(cfg.Configs))
+			for k, v := range cfg.Configs {
+				configs[k] = v
+			}
+			configs[tag] = other
+			localCfg.Configs = configs
 		}
 		gemModel := other.Models["chat"]
 		if gemModel == "" {
-			gemModel = "gemini-2.5-flash"
+			gemModel = "gemini-helium"
 		}
 		gemSel := aiSelection{Tag: tag, Model: gemModel, Reasoning: "none"}
-		text, err := chatText(ctx, cfg, gemSel, "请精准转写这段音频中的语音内容，只输出转写文本，不要添加任何解释。", "", chatOptions{audios: []aiBinaryPart{audio}})
+		text, err := chatText(ctx, localCfg, gemSel, "请精准转写这段音频中的语音内容，只输出转写文本，不要添加任何解释。", "", chatOptions{audios: []aiBinaryPart{audio}})
 		if err == nil && strings.TrimSpace(text) != "" {
+			return text, true
+		}
+		return "", false
+	}
+	if sel.Tag != "" {
+		if text, ok := tryGeminiTranscribe(sel.Tag); ok {
+			return text, nil
+		}
+	}
+	for _, tag := range cfg.sortedTags() {
+		if tag == sel.Tag {
+			continue
+		}
+		if text, ok := tryGeminiTranscribe(tag); ok {
 			return text, nil
 		}
 	}

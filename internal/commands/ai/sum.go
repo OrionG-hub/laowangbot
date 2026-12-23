@@ -45,6 +45,7 @@ func sumHelp(prefix string) string {
 		"• " + code("") + " - 总结当前群最近 100 条消息\n" +
 		"• " + code(" 500") + " - 指定消息数量（不限条数）\n" +
 		"• " + code(" today") + " - 总结今天 0 点以来的消息\n" +
+		"• 直接回复某人消息发 " + code(" [数量|today] [问题]") + " - 总结或速问该成员在本群的发言\n" +
 		"• " + code(" 50 刚才在吵什么") + " / " + code(" 问题") + " - 基于近期群聊记录回答问题\n" +
 		"• " + code(" 100 -m tag") + " - 单次指定 AI 配置标签\n\n" +
 		"<b>定时总结:</b>\n" +
@@ -151,12 +152,25 @@ func (s *Service) sumInstantOrQA(ctx context.Context, inv *command.Invocation) e
 		question = strings.TrimSpace(strings.Join(kept, " "))
 	}
 
+	var reply *bot.Message
+	var targetPeer tg.PeerClass
+	targetName := ""
+	if isDirectReply(inv.Message) {
+		if r, rerr := inv.Client.GetReply(ctx, inv.Message); rerr == nil && r != nil {
+			reply = r
+			if r.Sender != nil {
+				targetPeer = r.Sender
+				targetName = kit.OrDefault(inv.Client.Peers().Title(targetPeer), bot.PeerID(targetPeer))
+			}
+		}
+	}
+
 	// 有问题文本 -> 群聊速问模式（默认最近 50 条）
 	if question != "" {
 		if !explicitCount && !isToday {
 			count = 50
 		}
-		return s.sumAnswerQuestion(ctx, inv, cfg, count, since, mod, question)
+		return s.sumAnswerQuestion(ctx, inv, cfg, count, since, mod, question, reply, targetPeer, targetName)
 	}
 
 	// 无问题文本 -> 经典群聊总结模式（默认最近 100 条）
@@ -167,13 +181,16 @@ func (s *Service) sumInstantOrQA(ctx context.Context, inv *command.Invocation) e
 		return err
 	}
 	htmlBody, err := s.summarize(ctx, inv.Client, sumJob{
-		chatID:   inv.Message.ChatID,
-		count:    count,
-		since:    since,
-		provider: mod.Tag,
-		spoiler:  cfg.Summary.DefaultSpoiler,
-		beforeID: inv.Message.ID,
-		topicID:  inv.Message.TopicID,
+		chatID:     inv.Message.ChatID,
+		count:      count,
+		since:      since,
+		provider:   mod.Tag,
+		spoiler:    cfg.Summary.DefaultSpoiler,
+		beforeID:   inv.Message.ID,
+		topicID:    inv.Message.TopicID,
+		targetPeer: targetPeer,
+		targetName: targetName,
+		prefix:     inv.Prefix,
 	})
 	if err != nil {
 		return err
@@ -197,16 +214,26 @@ func (s *Service) sumInstantOrQA(ctx context.Context, inv *command.Invocation) e
 	return nil
 }
 
-func (s *Service) sumAnswerQuestion(ctx context.Context, inv *command.Invocation, cfg aiConfig, count, since int, mod aiModifiers, question string) error {
+func (s *Service) sumAnswerQuestion(ctx context.Context, inv *command.Invocation, cfg aiConfig, count, since int, mod aiModifiers, question string, reply *bot.Message, targetPeer tg.PeerClass, targetName string) error {
 	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
 	}
 	cutoff := since
-	rows, title, err := s.readChatMessages(ctx, inv.Client, inv.Message.ChatID, inv.Message.ID, inv.Message.TopicID, count, cutoff)
+	var rows []sumMessage
+	var title string
+	var err error
+	if targetPeer != nil {
+		rows, title, err = s.readMemberSumMessages(ctx, inv.Client, inv.Message.ChatID, targetPeer, inv.Message.ID, inv.Message.TopicID, count, cutoff, inv.Prefix)
+	} else {
+		rows, title, err = s.readChatMessages(ctx, inv.Client, inv.Message.ChatID, inv.Message.ID, inv.Message.TopicID, count, cutoff)
+	}
 	if err != nil {
 		return err
 	}
 	if len(rows) == 0 {
+		if targetPeer != nil {
+			return kit.Fail("未找到该成员在本群的可参考消息")
+		}
 		return kit.Fail("未找到可参考的群聊消息")
 	}
 	sel, err := cfg.applySelectionOverride(cfg.selection("chat"), mod.Tag, mod.Model)
@@ -218,6 +245,9 @@ func (s *Service) sumAnswerQuestion(ctx context.Context, inv *command.Invocation
 		sysPrompt = cfg.effectiveSystemPrompt(mod.Persona) + "\n\n" + sumQAPrompt
 	}
 	userText := fmt.Sprintf("群组：%s（最近 %d 条消息）\n\n聊天记录：\n%s\n\n问题：\n%s", title, len(rows), sumFormatMessages(rows), question)
+	if targetPeer != nil {
+		userText = fmt.Sprintf("群组：%s\n目标成员：%s（最近 %d 条发言）\n\n发言记录：\n%s\n\n问题：\n%s", title, targetName, len(rows), sumFormatMessages(rows), question)
+	}
 	preview := newLivePreview(ctx, inv, aiWorkingText)
 	defer preview.cleanup(ctx)
 
@@ -225,16 +255,17 @@ func (s *Service) sumAnswerQuestion(ctx context.Context, inv *command.Invocation
 	if err != nil {
 		return err
 	}
+	anchor := replyAnchor(inv.Message, reply)
 	if inv.Client.CanSendRich() {
 		if blocks := answerRich(question, answer, sources, model, cfg.Collapse); bot.RichFits(blocks) {
-			err := deliverRich(ctx, inv, blocks, replyAnchor(inv.Message, nil))
+			err := deliverRich(ctx, inv, blocks, anchor)
 			if !bot.RichRejected(err) {
 				return err
 			}
 		}
 	}
 	body := markdownToHTML(answer, cfg.Collapse) + sourcesHTML(sources)
-	return deliverAnswer(ctx, inv, answerPages(question, body, model, cfg.Collapse), replyAnchor(inv.Message, nil))
+	return deliverAnswer(ctx, inv, answerPages(question, body, model, cfg.Collapse), anchor)
 }
 
 func (s *Service) sumSet(ctx context.Context, inv *command.Invocation) error {
@@ -635,16 +666,232 @@ func (s *Service) readChatMessages(ctx context.Context, client *bot.Client, chat
 	return rows, title, nil
 }
 
+func (s *Service) readMemberSumMessages(ctx context.Context, client *bot.Client, chatID string, targetPeer tg.PeerClass, beforeID, topicID, count, cutoff int, prefix string) ([]sumMessage, string, error) {
+	input, err := client.ResolveTarget(ctx, chatID)
+	if err != nil {
+		return nil, "", kit.Fail("无法定位群组，请先在该群发过消息或用 here")
+	}
+	peer := peerOfInput(input, client.SelfID())
+	title, username := chatTitle(client, peer)
+	if title == "" {
+		title = chatID
+	}
+	if count <= 0 && cutoff <= 0 {
+		return nil, title, nil
+	}
+	linkID := bot.PeerID(peer)
+	targetID := bot.PeerID(targetPeer)
+	fallbackName := kit.OrDefault(client.Peers().Title(targetPeer), targetID)
+	var rows []sumMessage
+	done := false
+
+	appendMsg := func(message *tg.Message) bool {
+		if beforeID > 0 && message.ID >= beforeID {
+			return false
+		}
+		if cutoff > 0 && message.Date < cutoff {
+			done = true
+			return true
+		}
+		content := strings.TrimSpace(message.Message)
+		if prefix != "" && strings.HasPrefix(content, prefix) {
+			return false
+		}
+		fileName := sumFileName(message.Media)
+		if content == "" && fileName == "" {
+			return false
+		}
+		sender := fallbackName
+		senderID := targetID
+		if from, ok := message.GetFromID(); ok {
+			if name := client.Peers().Title(from); name != "" {
+				sender = name
+			}
+			senderID = bot.PeerID(from)
+		}
+		rows = append(rows, sumMessage{
+			Date:     message.Date,
+			Sender:   sender,
+			SenderID: senderID,
+			Text:     sumMessageText(message.Date, sender, content, fileName),
+			Content:  content,
+			Link:     sumMessageLink(linkID, message.ID, username),
+			URLs:     sumEntityURLs(message),
+			FileName: fileName,
+		})
+		return count > 0 && len(rows) >= count
+	}
+
+	searchedOK := false
+	var floodErr error
+	_, isCh := input.(*tg.InputPeerChannel)
+	_, isChat := input.(*tg.InputPeerChat)
+	if isCh || isChat {
+		if targetInput, terr := client.InputPeer(targetPeer); terr == nil {
+			offset := beforeID
+			page := 0
+			for !done && (count <= 0 || len(rows) < count) {
+				if err := ctx.Err(); err != nil {
+					return nil, "", err
+				}
+				if page > 0 {
+					if err := paceHistoryPage(ctx, page, true); err != nil {
+						return nil, "", err
+					}
+				}
+				page++
+				req := &tg.MessagesSearchRequest{
+					Peer:     input,
+					Filter:   &tg.InputMessagesFilterEmpty{},
+					OffsetID: offset,
+					Limit:    100,
+				}
+				req.SetFromID(targetInput)
+				if topicID > 0 && isCh {
+					req.SetTopMsgID(topicID)
+				}
+				res, serr := client.API().MessagesSearch(ctx, req)
+				if serr != nil {
+					if ctx.Err() != nil {
+						return nil, "", ctx.Err()
+					}
+					if wait, flooded := bot.FloodWait(serr); flooded {
+						floodErr = floodWaitFail(wait)
+						searchedOK = true
+					}
+					break
+				}
+				searchedOK = true
+				items, _ := client.Unpack(res)
+				if len(items) == 0 {
+					break
+				}
+				prevOffset := offset
+				for _, item := range items {
+					if id := kit.MessageID(item); id > 0 && (offset == 0 || id < offset) {
+						offset = id
+					}
+					if message, ok := item.(*tg.Message); ok {
+						if appendMsg(message) {
+							break
+						}
+					}
+				}
+				if offset == prevOffset {
+					break
+				}
+			}
+		}
+	}
+
+	if !searchedOK {
+		rows = rows[:0]
+		offset := beforeID
+		page := 0
+		emptyPages := 0
+		useReplies := topicID > 0 && isCh
+		for !done && (count <= 0 || len(rows) < count) {
+			if err := ctx.Err(); err != nil {
+				return nil, "", err
+			}
+			if page > 0 {
+				if err := paceHistoryPage(ctx, page, false); err != nil {
+					return nil, "", err
+				}
+			}
+			page++
+			var result tg.MessagesMessagesClass
+			if useReplies {
+				result, err = client.API().MessagesGetReplies(ctx, &tg.MessagesGetRepliesRequest{
+					Peer: input, MsgID: topicID, OffsetID: offset, Limit: 100,
+				})
+				if err != nil {
+					if _, flooded := bot.FloodWait(err); !flooded && ctx.Err() == nil {
+						useReplies = false
+						result, err = client.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+							Peer: input, OffsetID: offset, Limit: 100,
+						})
+					}
+				}
+			} else {
+				result, err = client.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+					Peer: input, OffsetID: offset, Limit: 100,
+				})
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, "", ctx.Err()
+				}
+				if wait, flooded := bot.FloodWait(err); flooded {
+					floodErr = floodWaitFail(wait)
+				}
+				break
+			}
+			items, _ := client.Unpack(result)
+			if len(items) == 0 {
+				break
+			}
+			prevOffset := offset
+			matchedInPage := 0
+			for _, item := range items {
+				if id := kit.MessageID(item); id > 0 && (offset == 0 || id < offset) {
+					offset = id
+				}
+				message, ok := item.(*tg.Message)
+				if !ok || (beforeID > 0 && message.ID >= beforeID) {
+					continue
+				}
+				var from tg.PeerClass
+				if f, ok := message.GetFromID(); ok {
+					from = f
+				} else if message.Out {
+					from = &tg.PeerUser{UserID: client.SelfID()}
+				} else {
+					from = peer
+				}
+				if bot.PeerID(from) == targetID {
+					matchedInPage++
+					if appendMsg(message) {
+						break
+					}
+				}
+			}
+			if matchedInPage == 0 {
+				emptyPages++
+				if emptyPages >= 30 {
+					break
+				}
+			} else {
+				emptyPages = 0
+			}
+			if offset == prevOffset {
+				break
+			}
+		}
+	}
+
+	if floodErr != nil && len(rows) == 0 {
+		return nil, "", floodErr
+	}
+	for left, right := 0, len(rows)-1; left < right; left, right = left+1, right-1 {
+		rows[left], rows[right] = rows[right], rows[left]
+	}
+	return rows, title, nil
+}
+
 type sumJob struct {
-	chatID    string
-	count     int
-	timeRange int
-	since     int
-	provider  string
-	prompt    string
-	spoiler   bool
-	beforeID  int
-	topicID   int
+	chatID     string
+	count      int
+	timeRange  int
+	since      int
+	provider   string
+	prompt     string
+	spoiler    bool
+	beforeID   int
+	topicID    int
+	targetPeer tg.PeerClass
+	targetName string
+	prefix     string
 }
 
 func (s *Service) summarize(ctx context.Context, client *bot.Client, job sumJob) (string, error) {
@@ -660,11 +907,20 @@ func (s *Service) summarize(ctx context.Context, client *bot.Client, job sumJob)
 	if cutoff <= 0 && job.timeRange > 0 {
 		cutoff = int(time.Now().Unix()) - job.timeRange*3600
 	}
-	rows, title, err := s.readChatMessages(ctx, client, job.chatID, job.beforeID, job.topicID, job.count, cutoff)
+	var rows []sumMessage
+	var title string
+	if job.targetPeer != nil {
+		rows, title, err = s.readMemberSumMessages(ctx, client, job.chatID, job.targetPeer, job.beforeID, job.topicID, job.count, cutoff, job.prefix)
+	} else {
+		rows, title, err = s.readChatMessages(ctx, client, job.chatID, job.beforeID, job.topicID, job.count, cutoff)
+	}
 	if err != nil {
 		return "", err
 	}
 	if len(rows) == 0 {
+		if job.targetPeer != nil {
+			return "", kit.Fail("未找到该成员在本群的可总结消息")
+		}
 		return "", kit.Fail("未找到可总结的消息")
 	}
 	prompt := job.prompt
@@ -673,6 +929,9 @@ func (s *Service) summarize(ctx context.Context, client *bot.Client, job sumJob)
 	}
 	if prompt == "" {
 		prompt = sumDefaultPrompt
+	}
+	if job.targetPeer != nil {
+		prompt = "注意：以下记录均为群成员「" + job.targetName + "」在本群的发言，请聚焦总结该成员的核心观点、参与的话题、分享的资源与动态，保持相同的 Telegram HTML 标签与 <a href=\"...\">来源</a> 链接格式。\n\n" + prompt
 	}
 	minSec := max(cfg.Summary.DefaultTimeoutSec, min(600, 30+len(rows)/10))
 	output, err := s.Chat(ctx, ChatRequest{
@@ -692,6 +951,9 @@ func (s *Service) summarize(ctx context.Context, client *bot.Client, job sumJob)
 	}
 	if job.spoiler && !strings.Contains(output, "<blockquote expandable>") {
 		output = "<blockquote expandable>" + output + "</blockquote>"
+	}
+	if job.targetPeer != nil {
+		return "📊 <b>群友发言总结</b>\n" + command.Escape(job.targetName+"（"+title+"）") + " · " + time.Now().Format("2006-01-02 15:04") + "\n\n" + output, nil
 	}
 	return "📊 <b>群组总结</b>\n" + command.Escape(title) + " · " + time.Now().Format("2006-01-02 15:04") + "\n\n" + output, nil
 }

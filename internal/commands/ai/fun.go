@@ -41,7 +41,7 @@ func (s *Service) handleProfile(ctx context.Context, inv *command.Invocation, ro
 	mod := parseModifiers(cfg, raw)
 
 	var reply *bot.Message
-	if inv.Message.ReplyToID != 0 {
+	if isDirectReply(inv.Message) {
 		if r, rerr := inv.Client.GetReply(ctx, inv.Message); rerr == nil && r != nil {
 			reply = r
 		}
@@ -324,22 +324,60 @@ func (s *Service) handleFact(ctx context.Context, inv *command.Invocation) error
 	own := mod.Text
 
 	var reply *bot.Message
-	if inv.Message.ReplyToID != 0 {
+	if isDirectReply(inv.Message) {
 		if r, rerr := inv.Client.GetReply(ctx, inv.Message); rerr == nil && r != nil {
 			reply = r
 		}
 	}
-	var chainTexts []string
 	var chainMsgs []*bot.Message
+	var chainTexts []string
+	var ancestorTexts []string
+	directText := ""
 	if reply != nil {
 		chainMsgs = append(chainMsgs, reply)
-		txt := reply.Text
+		directText = reply.Text
 		if q := strings.TrimSpace(inv.Message.QuoteText); q != "" {
-			txt = q
+			directText = q
 		}
-		chainTexts = append(chainTexts, txt)
+		chainTexts = append(chainTexts, directText)
+
+		seen := map[int]struct{}{inv.Message.ID: {}, reply.ID: {}}
+		cur := reply
+		for hop := 1; hop < maxReplyContextHops && cur.ReplyToID != 0; hop++ {
+			if cur.ReplyToPeer != nil && bot.PeerID(cur.ReplyToPeer) != cur.ChatID {
+				break
+			}
+			if _, dup := seen[cur.ReplyToID]; dup {
+				break
+			}
+			prev, prevErr := inv.Client.GetReply(ctx, cur)
+			if prevErr != nil || prev == nil {
+				break
+			}
+			seen[prev.ID] = struct{}{}
+			chainMsgs = append(chainMsgs, prev)
+			chainTexts = append(chainTexts, prev.Text)
+			ancestorTexts = append(ancestorTexts, prev.Text)
+			cur = prev
+		}
+		slices.Reverse(chainTexts)
+		slices.Reverse(ancestorTexts)
 	}
-	claim, userText := composeQuestion(own, chainTexts)
+	var claim, userText string
+	if own == "" {
+		if ownLabel, ownPrompt := directMediaPrompt(inv.Message); ownLabel != "" {
+			claim = ownLabel
+			_, userText = composeQuestion(ownPrompt, chainTexts)
+		} else if reply != nil && cleanAIContextText(directText) == "" {
+			if replyLabel, replyPrompt := directMediaPrompt(reply); replyLabel != "" {
+				claim = replyLabel
+				_, userText = composeQuestion(replyPrompt, ancestorTexts)
+			}
+		}
+	}
+	if claim == "" && userText == "" {
+		claim, userText = composeQuestion(own, chainTexts)
+	}
 	fromReply, _ := collectImages(ctx, inv.Client, reply)
 	fromOwn, _ := collectImages(ctx, inv.Client, inv.Message)
 	images := mergeImages(fromReply, fromOwn)
@@ -356,11 +394,15 @@ func (s *Service) handleFact(ctx context.Context, inv *command.Invocation) error
 	if atts.textBlock != "" {
 		userText = strings.TrimSpace(userText + "\n\n" + atts.textBlock)
 	}
-	if claim == "" && len(images.images) == 0 && len(atts.pdfs) == 0 {
+	if claim == "" && len(images.images) == 0 && len(atts.pdfs) == 0 && len(atts.audios) == 0 {
 		return kit.Fail("用法：ai fact 待核查内容（或回复消息使用 ai fact）")
 	}
 	if claim == "" {
-		claim = "核查图片/附件中的说法"
+		if len(atts.audios) > 0 {
+			claim = "语音消息"
+		} else {
+			claim = "核查图片/附件中的说法"
+		}
 	}
 
 	if err := inv.EditText(ctx, aiWorkingText); err != nil {
@@ -370,10 +412,32 @@ func (s *Service) handleFact(ctx context.Context, inv *command.Invocation) error
 	if err != nil {
 		return err
 	}
+	options := chatOptions{images: images.images, pdfs: atts.pdfs}
+	if len(atts.audios) > 0 {
+		if prov, ok := cfg.Configs[sel.Tag]; ok && resolveProviderType(prov) == "gemini" {
+			options.audios = atts.audios
+			if atts.audios[0].Meta != "" {
+				userText = strings.TrimSpace(userText + "\n\n" + atts.audios[0].Meta)
+			}
+		} else {
+			var transcripts []string
+			for _, audio := range atts.audios {
+				tr, trErr := transcribeAudio(ctx, cfg, cfg.selection("chat"), audio)
+				if trErr != nil {
+					return trErr
+				}
+				if strings.TrimSpace(tr) != "" {
+					transcripts = append(transcripts, strings.TrimSpace(tr))
+				}
+			}
+			if len(transcripts) > 0 {
+				userText = strings.TrimSpace(userText + "\n\n[语音内容]:\n" + strings.Join(transcripts, "\n"))
+			}
+		}
+	}
 	preview := newLivePreview(ctx, inv, aiWorkingText)
 	defer preview.cleanup(ctx)
 
-	options := chatOptions{images: images.images, pdfs: atts.pdfs}
 	answer, sources, model, err := askWithFallback(ctx, cfg, sel, true, mod.Tag != "", userText, factPrompt, options, preview.onDelta)
 	if err != nil {
 		// 若搜索模型不支持联网工具，回退普通模型分析
@@ -422,7 +486,7 @@ func (s *Service) handleJudge(ctx context.Context, inv *command.Invocation) erro
 	}
 
 	var reply *bot.Message
-	if inv.Message.ReplyToID != 0 {
+	if isDirectReply(inv.Message) {
 		if r, rerr := inv.Client.GetReply(ctx, inv.Message); rerr == nil && r != nil {
 			reply = r
 		}

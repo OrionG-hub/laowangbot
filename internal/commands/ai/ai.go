@@ -160,6 +160,61 @@ func aiDefaults() aiConfig {
 		TTS:     aiTTSConfig{Voices: map[string]string{}, Covers: map[string]string{}}}
 }
 
+const (
+	defaultGeminiImageModel   = "gemini-nano-banana-3"
+	fallbackGeminiImageModel  = "gemini-nano-banana-2.1"
+	fallbackGeminiImageModel2 = "gemini-3.1-flash-image"
+)
+
+func resolveImageModelAlias(model string) string {
+	trimmed := strings.TrimSpace(model)
+	switch strings.ToLower(trimmed) {
+	case "banana", "banana3", "nano-banana", "nano-banana-3":
+		return defaultGeminiImageModel
+	case "banana2.1", "nano-banana-2.1":
+		return fallbackGeminiImageModel
+	case "banana2", "nano-banana-2":
+		return fallbackGeminiImageModel2
+	case "banana-pro", "nano-banana-pro":
+		return "gemini-3-pro-image"
+	case "banana-lite", "nano-banana-lite":
+		return "gemini-3.1-flash-lite-image"
+	}
+	return trimmed
+}
+
+func (c aiConfig) isGeminiCapable(tag string, prov aiProvider) bool {
+	kind := resolveProviderType(prov)
+	if kind == "gemini" || kind == "local-cliproxy" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(prov.Models["chat"]), "gemini") {
+		return true
+	}
+	if tag == c.CurrentChatTag && strings.Contains(strings.ToLower(c.CurrentChatModel), "gemini") {
+		return true
+	}
+	return false
+}
+
+func (c aiConfig) detectGeminiCapableTag() string {
+	if c.CurrentChatTag != "" {
+		if prov, ok := c.Configs[c.CurrentChatTag]; ok && c.isGeminiCapable(c.CurrentChatTag, prov) {
+			return c.CurrentChatTag
+		}
+	}
+	for _, tag := range c.sortedTags() {
+		if c.isGeminiCapable(tag, c.Configs[tag]) {
+			return tag
+		}
+	}
+	return ""
+}
+
+func isDirectReply(msg *bot.Message) bool {
+	return msg != nil && msg.ReplyToID != 0 && (msg.TopicID == 0 || msg.ReplyToID != msg.TopicID)
+}
+
 func (c *aiConfig) normalize() {
 	if c.Configs == nil {
 		c.Configs = map[string]aiProvider{}
@@ -182,6 +237,32 @@ func (c *aiConfig) normalize() {
 	for tag, provider := range c.Configs {
 		provider.Tag = tag
 		c.Configs[tag] = provider
+	}
+	if c.CurrentImageTag == "" || c.CurrentImageModel == "" {
+		if gTag := c.detectGeminiCapableTag(); gTag != "" {
+			if c.CurrentImageTag == "" {
+				c.CurrentImageTag = gTag
+			}
+			if c.CurrentImageModel == "" {
+				if m := c.Configs[c.CurrentImageTag].Models["image"]; m != "" {
+					c.CurrentImageModel = resolveImageModelAlias(m)
+				} else {
+					c.CurrentImageModel = defaultGeminiImageModel
+				}
+			}
+			if prov, ok := c.Configs[c.CurrentImageTag]; ok && prov.Models["image"] == "" {
+				models := make(map[string]string, len(prov.Models)+1)
+				for k, v := range prov.Models {
+					models[k] = v
+				}
+				models["image"] = c.CurrentImageModel
+				prov.Models = models
+				c.Configs[c.CurrentImageTag] = prov
+			}
+		}
+	}
+	if c.CurrentImageModel != "" {
+		c.CurrentImageModel = resolveImageModelAlias(c.CurrentImageModel)
 	}
 	for _, field := range []*string{&c.CurrentChatReasoningEffort, &c.CurrentSearchReasoningEffort} {
 		if !slices.Contains(ReasoningValues, strings.ToLower(strings.TrimSpace(*field))) {
@@ -279,7 +360,7 @@ func (s *Service) translate(ctx context.Context, text, target string) (string, e
 
 func aiHelp(prefix string) string {
 	p := command.Escape(prefix)
-	return "<blockquote expandable><b>🤖 智能 AI 助手</b>\n\n<b>💬 对话与搜索:</b>\n• <code>" + p + "ai 问题</code> - 简洁联网问答（不套用当前人设；自动回溯回复链/图片/文档/语音/网页链接）\n• <code>" + p + "ai @人设 问题</code> / <code>" + p + "ai -m tag 问题</code> - 单次指定人设或模型\n• <code>" + p + "ai search 问题</code> - 强制联网搜索\n• <code>" + p + "ai pk [tag1,tag2] 问题</code> - 多模型并排 PK\n\n<b>🎭 人设与语音嘴替（原 .t）:</b>\n• <code>" + p + "ai r [人设] [内容]</code>（<code>rp</code>/<code>chat</code>） - 文字人格回复/回怼（支持回复链上下文）\n• <code>" + p + "ai role</code> - 查看/切换默认人设（仅作用于 <code>ai r</code> / <code>ai t</code>；御姐/尤物(骚女)/萝莉/正常/油腻大叔/毒舌/嘴臭等）\n• <code>" + p + "ai role add 名称 提示词</code> / <code>use 名称|off</code>\n• <code>" + p + "ai t [人设|音色] [-v 音色] [补充指令]</code> - 智能结合上下文生成语音回复/回怼\n• <code>" + p + "ai t say [-v 音色] [文本]</code> - 原文朗读（不经 AI 改写）\n• <code>" + p + "ai t song 歌名 歌手 文本</code> - 带封面 MP3\n• <code>" + p + "ai t voice [页码|音色名|#序号]</code>（或 <code>role</code>） / <code>key 密钥</code> / <code>model [名]</code> / <code>fm 链接</code>\n\n<b>📊 群聊摘要与速问（原 .sum）:</b>\n• <code>" + p + "ai sum [数量|today]</code> - 摘要当前群（默认 100 条，不限条数）\n• <code>" + p + "ai sum [数量|today] 问题</code> - 基于近期聊天记录速问\n• <code>" + p + "ai sum add here 2h 100</code> / <code>list</code> / <code>run ID</code> / <code>del ID</code> / <code>edit ID</code> / <code>set</code>\n\n<b>🎨 生图与改图:</b>\n• <code>" + p + "ai img 描述</code> - 文生图；回复图片或群友消息自动改图/二创头像\n• <code>" + p + "ai img preview [on|off]</code>\n\n<b>🎲 群聊整活与查证:</b>\n• <code>" + p + "ai profile [数量]</code>（<code>鉴定</code>） - 群友成分画像与 MBTI 盲猜\n• <code>" + p + "ai roast [数量]</code>（<code>锐评</code>） - 毒舌锐评群友\n• <code>" + p + "ai fact [内容]</code>（<code>查证</code>） - 暴论联网核查打假\n• <code>" + p + "ai judge [数量]</code>（<code>断案</code>） - 群聊赛博判官\n\n<b>⚙️ 模型与配置:</b>\n• <code>" + p + "ai config add tag url key [type]</code> / <code>list</code> / <code>set</code> / <code>del</code>\n• <code>" + p + "ai model chat|search|image tag model</code> / <code>use [序号|tag]</code>\n• <code>" + p + "ai fallback [auto|set tag1 tag2|off]</code> - 失败自动容灾回退\n• <code>" + p + "ai reasoning</code> / <code>service</code> / <code>prompt</code> / <code>collapse</code> / <code>timeout</code> / <code>telegraph</code></blockquote>\n\n<b>密钥配置：</b>涉及 API Key 的命令请在收藏夹中执行。旧版 <code>sum.json</code> / <code>t.json</code> 启动自动合并。"
+	return "<blockquote expandable><b>🤖 智能 AI 助手</b>\n\n<b>💬 对话与搜索:</b>\n• <code>" + p + "ai 问题</code> - 简洁联网问答（不套用当前人设；自动回溯回复链/图片/文档/语音/网页链接）\n• <code>" + p + "ai @人设 问题</code> / <code>" + p + "ai -m tag 问题</code> - 单次指定人设或模型\n• <code>" + p + "ai search 问题</code> - 强制联网搜索\n• <code>" + p + "ai pk [tag1,tag2] 问题</code> - 多模型并排 PK\n\n<b>🎭 人设与语音嘴替（原 .t）:</b>\n• <code>" + p + "ai r [人设] [内容]</code>（<code>rp</code>/<code>chat</code>） - 文字人格回复/回怼（支持回复链上下文）\n• <code>" + p + "ai role</code> - 查看/切换默认人设（仅作用于 <code>ai r</code> / <code>ai t</code>；御姐/尤物(骚女)/萝莉/正常/油腻大叔/毒舌/嘴臭等）\n• <code>" + p + "ai role add 名称 提示词</code> / <code>use 名称|off</code>\n• <code>" + p + "ai t [人设|音色] [-v 音色] [补充指令]</code> - 智能结合上下文生成语音回复/回怼\n• <code>" + p + "ai t say [-v 音色] [文本]</code> - 原文朗读（不经 AI 改写）\n• <code>" + p + "ai t song 歌名 歌手 文本</code> - 带封面 MP3\n• <code>" + p + "ai t voice [页码|音色名|#序号]</code>（或 <code>role</code>） / <code>key 密钥</code> / <code>model [名]</code> / <code>fm 链接</code>\n\n<b>📊 群聊摘要与速问（原 .sum）:</b>\n• <code>" + p + "ai sum [数量|today]</code> - 摘要当前群（默认 100 条，不限条数；回复某人消息时总结该成员本群发言）\n• <code>" + p + "ai sum [数量|today] 问题</code> - 基于近期聊天记录速问（回复某人消息时仅参考该成员发言）\n• <code>" + p + "ai sum add here 2h 100</code> / <code>list</code> / <code>run ID</code> / <code>del ID</code> / <code>edit ID</code> / <code>set</code>\n\n<b>🎨 生图与改图:</b>\n• <code>" + p + "ai img [描述]</code> - AI 自动优化提示词后生图（默认 Nano Banana）；支持回复文字/语音/图片或群友头像二创\n• <code>" + p + "ai img preview [on|off]</code>\n\n<b>🎲 群聊整活与查证:</b>\n• <code>" + p + "ai profile [数量]</code>（<code>鉴定</code>） - 群友成分画像与 MBTI 盲猜\n• <code>" + p + "ai roast [数量]</code>（<code>锐评</code>） - 毒舌锐评群友\n• <code>" + p + "ai fact [内容]</code>（<code>查证</code>） - 暴论联网核查打假\n• <code>" + p + "ai judge [数量]</code>（<code>断案</code>） - 群聊赛博判官\n\n<b>⚙️ 模型与配置:</b>\n• <code>" + p + "ai config add tag url key [type]</code> / <code>list</code> / <code>set</code> / <code>del</code>\n• <code>" + p + "ai model chat|search|image tag model</code> / <code>use [序号|tag]</code>\n• <code>" + p + "ai fallback [auto|set tag1 tag2|off]</code> - 失败自动容灾回退\n• <code>" + p + "ai reasoning</code> / <code>service</code> / <code>prompt</code> / <code>collapse</code> / <code>timeout</code> / <code>telegraph</code></blockquote>\n\n<b>密钥配置：</b>涉及 API Key 的命令请在收藏夹中执行。旧版 <code>sum.json</code> / <code>t.json</code> 启动自动合并。"
 }
 
 // Register 注册 .ai 及其内置定时摘要任务。
@@ -443,6 +524,9 @@ func (s *Service) handle(ctx context.Context, inv *command.Invocation) error {
 		}
 		if (mode != "chat" && mode != "search" && mode != "image") || tag == "" || model == "" {
 			return kit.Fail("用法：ai model chat|search|image tag model")
+		}
+		if mode == "image" {
+			model = resolveImageModelAlias(model)
 		}
 		if err := AssertAllowedModel(model); err != nil {
 			return err
@@ -786,13 +870,17 @@ func (s *Service) askWithMode(ctx context.Context, inv *command.Invocation, mode
 		}
 	}
 	own := mod.Text
-	reply, err := inv.Client.GetReply(ctx, inv.Message)
-	if err != nil {
-		if own == "" {
-			return err
+	var reply *bot.Message
+	if isDirectReply(inv.Message) {
+		var rerr error
+		reply, rerr = inv.Client.GetReply(ctx, inv.Message)
+		if rerr != nil {
+			if own == "" {
+				return rerr
+			}
+			inv.Log.Warn("ai.reply_unavailable", "error", rerr.Error())
+			reply = nil
 		}
-		inv.Log.Warn("ai.reply_unavailable", "error", err.Error())
-		reply = nil
 	}
 
 	// 沿 reply_to 链向上回溯多轮（如：原图 -> 上一轮 AI 回答 -> 本轮追问），

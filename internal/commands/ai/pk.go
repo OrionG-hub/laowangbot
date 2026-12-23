@@ -102,18 +102,24 @@ func (s *Service) handlePK(ctx context.Context, inv *command.Invocation) error {
 	mod := parseModifiers(cfg, questionText(inv, skip))
 	own := mod.Text
 
-	reply, err := inv.Client.GetReply(ctx, inv.Message)
-	if err != nil {
-		if own == "" {
-			return err
+	var reply *bot.Message
+	if isDirectReply(inv.Message) {
+		var rerr error
+		reply, rerr = inv.Client.GetReply(ctx, inv.Message)
+		if rerr != nil {
+			if own == "" {
+				return rerr
+			}
+			reply = nil
 		}
-		reply = nil
 	}
 	var chainMsgs []*bot.Message
 	var chainTexts []string
+	var ancestorTexts []string
+	directText := ""
 	if reply != nil {
 		chainMsgs = append(chainMsgs, reply)
-		directText := reply.Text
+		directText = reply.Text
 		if q := strings.TrimSpace(inv.Message.QuoteText); q != "" {
 			directText = q
 		}
@@ -134,11 +140,27 @@ func (s *Service) handlePK(ctx context.Context, inv *command.Invocation) error {
 			seen[prev.ID] = struct{}{}
 			chainMsgs = append(chainMsgs, prev)
 			chainTexts = append(chainTexts, prev.Text)
+			ancestorTexts = append(ancestorTexts, prev.Text)
 			cur = prev
 		}
 		slices.Reverse(chainTexts)
+		slices.Reverse(ancestorTexts)
 	}
-	question, userText := composeQuestion(own, chainTexts)
+	var question, userText string
+	if own == "" {
+		if ownLabel, ownPrompt := directMediaPrompt(inv.Message); ownLabel != "" {
+			question = ownLabel
+			_, userText = composeQuestion(ownPrompt, chainTexts)
+		} else if reply != nil && cleanAIContextText(directText) == "" {
+			if replyLabel, replyPrompt := directMediaPrompt(reply); replyLabel != "" {
+				question = replyLabel
+				_, userText = composeQuestion(replyPrompt, ancestorTexts)
+			}
+		}
+	}
+	if question == "" && userText == "" {
+		question, userText = composeQuestion(own, chainTexts)
+	}
 	fromReply, _ := collectImages(ctx, inv.Client, reply)
 	fromOwn, _ := collectImages(ctx, inv.Client, inv.Message)
 	images := mergeImages(fromReply, fromOwn)
@@ -147,12 +169,38 @@ func (s *Service) handlePK(ctx context.Context, inv *command.Invocation) error {
 	if atts.textBlock != "" {
 		userText = strings.TrimSpace(userText + "\n\n" + atts.textBlock)
 	}
-	if question == "" && len(images.images) == 0 && len(atts.pdfs) == 0 {
+	if question == "" && len(images.images) == 0 && len(atts.pdfs) == 0 && len(atts.audios) == 0 {
 		return kit.Fail("用法：ai pk [tag1,tag2[,tag3]] 问题")
 	}
 
 	if err := inv.EditText(ctx, aiWorkingText); err != nil {
 		return err
+	}
+
+	audioTranscriptBlock := ""
+	if len(atts.audios) > 0 {
+		needTranscript := false
+		for _, t := range targets {
+			if prov, ok := cfg.Configs[t.Tag]; !ok || resolveProviderType(prov) != "gemini" {
+				needTranscript = true
+				break
+			}
+		}
+		if needTranscript {
+			var transcripts []string
+			for _, audio := range atts.audios {
+				tr, trErr := transcribeAudio(ctx, cfg, cfg.selection("chat"), audio)
+				if trErr != nil {
+					return trErr
+				}
+				if strings.TrimSpace(tr) != "" {
+					transcripts = append(transcripts, strings.TrimSpace(tr))
+				}
+			}
+			if len(transcripts) > 0 {
+				audioTranscriptBlock = "[语音内容]:\n" + strings.Join(transcripts, "\n")
+			}
+		}
 	}
 
 	systemPrompt := cfg.qaSystemPrompt(mod.Persona)
@@ -169,7 +217,16 @@ func (s *Service) handlePK(ctx context.Context, inv *command.Invocation) error {
 				Reasoning: cfg.CurrentChatReasoningEffort,
 				Tier:      cfg.CurrentChatServiceTier,
 			}
-			ans, callErr := chatText(ctx, cfg, sel, userText, systemPrompt, chatOptions{images: images.images, pdfs: atts.pdfs})
+			opts := chatOptions{images: images.images, pdfs: atts.pdfs}
+			targetText := userText
+			if len(atts.audios) > 0 {
+				if prov, ok := cfg.Configs[t.Tag]; ok && resolveProviderType(prov) == "gemini" {
+					opts.audios = atts.audios
+				} else if audioTranscriptBlock != "" {
+					targetText = strings.TrimSpace(targetText + "\n\n" + audioTranscriptBlock)
+				}
+			}
+			ans, callErr := chatText(ctx, cfg, sel, targetText, systemPrompt, opts)
 			results[idx] = pkResult{
 				Tag:     t.Tag,
 				Model:   t.Model,

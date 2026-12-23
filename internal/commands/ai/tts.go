@@ -564,12 +564,33 @@ func (s *Service) ttsSpeakVerbatim(ctx context.Context, inv *command.Invocation,
 		}
 	}
 	var reply *bot.Message
-	if inv.Message.ReplyToID != 0 {
+	editedWorking := false
+	if isDirectReply(inv.Message) {
 		if r, err := inv.Client.GetReply(ctx, inv.Message); err == nil && r != nil {
 			reply = r
 			if text == "" {
-				text = r.Text
+				if q := strings.TrimSpace(inv.Message.QuoteText); q != "" {
+					text = q
+				} else {
+					text = r.Text
+				}
 			}
+		}
+	}
+	if !song && text == "" && reply != nil {
+		atts := collectAttachments(ctx, inv.Client, reply)
+		if len(atts.audios) > 0 {
+			if err := inv.EditText(ctx, aiWorkingText); err != nil {
+				return err
+			}
+			editedWorking = true
+			tr, trErr := transcribeAudio(ctx, cfg, cfg.selection("chat"), atts.audios[0])
+			if trErr != nil {
+				return trErr
+			}
+			text = tr
+		} else if atts.textBlock != "" {
+			text = atts.textBlock
 		}
 	}
 	if text == "" {
@@ -582,8 +603,10 @@ func (s *Service) ttsSpeakVerbatim(ctx context.Context, inv *command.Invocation,
 	if count := utf8.RuneCountInString(text); count > ttsMaxText {
 		return inv.EditText(ctx, fmt.Sprintf("❌ 太长了：%d 字，一次最多 %d 字", count, ttsMaxText))
 	}
-	if err := inv.EditText(ctx, aiWorkingText); err != nil {
-		return err
+	if !editedWorking {
+		if err := inv.EditText(ctx, aiWorkingText); err != nil {
+			return err
+		}
 	}
 	audio, err := synthesizeFish(ctx, cfg.TTS.Model, apiKey, voiceID, text)
 	if err != nil {
@@ -682,7 +705,7 @@ func (s *Service) ttsSmartReply(ctx context.Context, inv *command.Invocation) er
 	_, voicePrompt, voiceName, voiceID, instruction := resolveTTSPersonaAndVoice(cfg, selfID, mod.Persona, voiceFlag, mod.Text)
 
 	var reply *bot.Message
-	if inv.Message.ReplyToID != 0 {
+	if isDirectReply(inv.Message) {
 		if r, rerr := inv.Client.GetReply(ctx, inv.Message); rerr == nil && r != nil {
 			reply = r
 		}
@@ -746,6 +769,9 @@ func (s *Service) ttsSmartReply(ctx context.Context, inv *command.Invocation) er
 	}
 	if atts.textBlock != "" {
 		userParts = append(userParts, atts.textBlock)
+	}
+	if len(atts.audios) > 0 && atts.audios[0].Meta != "" {
+		userParts = append(userParts, atts.audios[0].Meta)
 	}
 	if instruction != "" {
 		userParts = append(userParts, "补充要求/你想说的话题：\n"+instruction)

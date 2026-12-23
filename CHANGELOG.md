@@ -1,6 +1,12 @@
 # 变更记录
 
-版本规则：本次主程序升级到 1.1.28。
+版本规则：本次主程序升级到 1.1.29。
+
+## 1.1.29
+
+- `.ai img` 自动默认启用 Gemini Nano Banana 生图模型（优先 `gemini-nano-banana-3`，不可用时自动回退 `gemini-nano-banana-2.1` / `gemini-3.1-flash-image`，支持 `banana` 等别名），生图前自动调用对话模型优化提示词，并支持直接回复文字/语音/图片/群友头像。
+- `.ai sum` 回复某人消息时改为总结或速问该成员在本群的发言（带来源链接、服务端搜索与阶梯节流）。
+- 补齐 `.ai t say`、`.ai fact`、`.ai pk` 对语音/MP3/附件回复与话题（Forum Topic）消息的完整支持，并增强 `local-cliproxy` 节点的原生语音转写。
 
 ## 1.1.28
 
